@@ -115,6 +115,16 @@ def is_private_or_metadata_ip(
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return is_private_or_metadata_ip(ip.ipv4_mapped, allow_loopback=allow_loopback)
 
+    # Teredo and 6to4 addresses embed an IPv4 destination that can itself point
+    # at loopback, private space, or a cloud metadata endpoint.
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.teredo is not None:
+            for embedded in ip.teredo:
+                if is_private_or_metadata_ip(embedded, allow_loopback=allow_loopback):
+                    return True
+        if ip.sixtofour is not None and is_private_or_metadata_ip(ip.sixtofour, allow_loopback=allow_loopback):
+            return True
+
     if ip.is_loopback:
         return not allow_loopback
 

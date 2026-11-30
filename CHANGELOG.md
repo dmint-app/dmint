@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.9] - 2026-11-30
+
+### MCP SSRF, Pinned TLS & Webhook Authenticity
+- **Injectable Pinned Openers (`M-01`, `M-03`)**:
+  - `Policy.from_url()` and `_post_json()` accept an optional `opener`, and both now share `_build_pinned_opener()`, which disables proxies and redirects while pinning TCP connections to the DNS-validated address. Pinned HTTPS connections still pass the original hostname as SNI and verify the certificate against it.
+- **SSRF Edge-Encoding Vectors (`M-02`)**:
+  - `is_private_or_metadata_ip()` now inspects Teredo (`2001::/32`) and 6to4 (`2002::/16`) embedded IPv4 endpoints. Added an explicit vector table covering decimal, octal, hex, dword, and short IPv4, IPv4-mapped IPv6, IPv6 ULA/link-local, and cloud metadata hostnames.
+- **Stdio Command Validation (`M-04`)**:
+  - `mcp_protection.json` stdio commands and arguments reject NUL and newline characters. When `DMINT_MCP_ALLOWED_COMMANDS` is set, the executable basename must appear in the comma-separated allowlist.
+- **Webhook HMAC Signing & Replay Window (`M-05`–`M-08`)**:
+  - Slack, Discord, and Teams approval payloads now display the first 16 characters of the exact request fingerprint so approvers can cross-check the digest.
+  - Webhook delivery supports `DMINT_WEBHOOK_SECRET` / `DMINT_WEBHOOK_SECRET_FILE`; signed deliveries include `X-Dmint-Timestamp` and `X-Dmint-Signature-256` over `"<timestamp>." + raw_body`. Added `verify_webhook_signature()` using `hmac.compare_digest` with a default 300-second replay window.
+
 ## [2.0.8] - 2026-11-27
 
 ### Approvals, Store ABC, Key Separation & Secret Loading

@@ -14,14 +14,18 @@ at-most-once and has no automatic retry.
 from __future__ import annotations
 
 from http.client import HTTPMessage
+import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -148,6 +152,10 @@ def build_slack_payload(
                     {"type": "mrkdwn", "text": f"*Agent / Principal:*\n`{agent_id}`"},
                     {"type": "mrkdwn", "text": f"*Tool / Action:*\n`{tool_action}`"},
                     {"type": "mrkdwn", "text": f"*Resource / Target:*\n`{resource}`"},
+                    {
+                        "type": "mrkdwn",
+                        "text": f"*Request Fingerprint:*\n`{record.request_fingerprint[:16]}`",
+                    },
                 ],
             },
             {
@@ -195,6 +203,11 @@ def build_discord_payload(
                         "value": f"```bash\n{approve_cmd}\n```",
                         "inline": False,
                     },
+                    {
+                        "name": "Request Fingerprint",
+                        "value": f"`{record.request_fingerprint[:16]}`",
+                        "inline": False,
+                    },
                 ],
             }
         ],
@@ -232,6 +245,7 @@ def build_teams_payload(
                     {"name": "Agent / Principal:", "value": agent_id},
                     {"name": "Tool / Action:", "value": tool_action},
                     {"name": "Resource / Target:", "value": resource},
+                    {"name": "Request Fingerprint:", "value": record.request_fingerprint[:16]},
                 ],
                 "text": f"**To approve, run:**\n\n`{approve_cmd}`",
             }
@@ -502,11 +516,75 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         )
 
 
+def _build_pinned_opener(pinned_ip: str | None) -> Any:
+    """Build a no-proxy, no-redirect opener that pins TCP connects to ``pinned_ip``."""
+    handlers: list[Any] = [urllib.request.ProxyHandler({}), _NoRedirectHandler()]
+    if pinned_ip:
+        handlers.extend(
+            (
+                _PinnedHTTPHandler(pinned_ip),
+                _PinnedHTTPSHandler(pinned_ip),
+            )
+        )
+    return urllib.request.build_opener(*handlers)
+
+
+def _webhook_signature_headers(
+    raw_body: bytes,
+    secret: str | None,
+) -> dict[str, str]:
+    """Return replay-resistant HMAC-SHA256 headers for a webhook body."""
+    if not secret:
+        return {}
+    timestamp = str(int(time.time()))
+    signed_payload = f"{timestamp}.".encode("utf-8") + raw_body
+    signature = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    return {
+        "X-Dmint-Timestamp": timestamp,
+        "X-Dmint-Signature-256": f"sha256={signature}",
+    }
+
+
+def verify_webhook_signature(
+    body_bytes: bytes,
+    timestamp_header: str,
+    signature_header: str,
+    secret: str,
+    *,
+    max_age_seconds: int = 300,
+) -> bool:
+    """Verify a Dmint webhook HMAC-SHA256 signature and enforce its replay window.
+
+    Returns ``False`` for malformed headers, stale/future timestamps, or a
+    signature mismatch. The comparison uses :func:`hmac.compare_digest`.
+    """
+    if not isinstance(body_bytes, (bytes, bytearray)):
+        return False
+    if not isinstance(timestamp_header, str) or not isinstance(signature_header, str):
+        return False
+    if not isinstance(secret, str) or not secret:
+        return False
+    if not signature_header.startswith("sha256="):
+        return False
+    try:
+        timestamp = int(timestamp_header.strip())
+    except (TypeError, ValueError):
+        return False
+    if abs(int(time.time()) - timestamp) > max_age_seconds:
+        return False
+    signed_payload = f"{timestamp}.".encode("utf-8") + bytes(body_bytes)
+    expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    provided = signature_header[len("sha256=") :].strip().lower()
+    return hmac.compare_digest(expected, provided)
+
+
 def _post_json(
     url: str | ValidatedWebhookURL,
     payload: dict[str, Any],
     *,
     timeout: float = DEFAULT_WEBHOOK_TIMEOUT_SECONDS,
+    secret: str | None = None,
+    opener: Any = None,
 ) -> None:
     """Send a webhook POST pinned to the address validated before dispatch."""
     validated: ValidatedWebhookURL
@@ -515,32 +593,26 @@ def _post_json(
     else:
         validated = cast(ValidatedWebhookURL, validate_webhook_url(url))
     data = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": get_user_agent("webhook"),
+        **_webhook_signature_headers(data, secret),
+    }
     req = urllib.request.Request(
         str(validated),
         data=data,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": get_user_agent("webhook"),
-        },
+        headers=headers,
         method="POST",
     )
-    urlopen_obj = urllib.request.urlopen
-    if hasattr(urlopen_obj, "assert_called") or hasattr(urlopen_obj, "return_value"):
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", None) or resp.getcode()
-            if status and status >= 400:
-                raise urllib.error.HTTPError(str(validated), status, f"HTTP Error {status}", resp.headers, None)
-            return
-
-    handlers: list[Any] = [urllib.request.ProxyHandler({}), _NoRedirectHandler()]
-    if validated.pinned_ip:
-        handlers.extend(
-            (
-                _PinnedHTTPHandler(validated.pinned_ip),
-                _PinnedHTTPSHandler(validated.pinned_ip),
-            )
-        )
-    opener = urllib.request.build_opener(*handlers)
+    if opener is None:
+        urlopen_obj = urllib.request.urlopen
+        if hasattr(urlopen_obj, "assert_called") or hasattr(urlopen_obj, "return_value"):
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+                if status and status >= 400:
+                    raise urllib.error.HTTPError(str(validated), status, f"HTTP Error {status}", resp.headers, None)
+                return
+        opener = _build_pinned_opener(validated.pinned_ip)
     with opener.open(req, timeout=timeout) as resp:
         status = getattr(resp, "status", None) or resp.getcode()
         if status and status >= 400:
@@ -556,6 +628,7 @@ class WebhookConfig:
     teams_url: str | None = None
     timeout: float = DEFAULT_WEBHOOK_TIMEOUT_SECONDS
     allowed_hosts: tuple[str, ...] = ()
+    secret: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> WebhookConfig:
@@ -567,6 +640,18 @@ class WebhookConfig:
             or target_env.get("DMINT_MSTEAMS_WEBHOOK_URL", "").strip()
             or None
         )
+
+        secret = target_env.get("DMINT_WEBHOOK_SECRET", "").strip() or None
+        if secret is None:
+            secret_file = target_env.get("DMINT_WEBHOOK_SECRET_FILE", "").strip()
+            if secret_file:
+                path = Path(secret_file).expanduser()
+                try:
+                    secret = path.read_text(encoding="utf-8").strip() or None
+                except OSError as exc:
+                    raise ValueError(f"cannot read DMINT_WEBHOOK_SECRET_FILE at '{path}'") from exc
+                if secret is None:
+                    raise ValueError(f"DMINT_WEBHOOK_SECRET_FILE at '{path}' is empty")
 
         timeout = DEFAULT_WEBHOOK_TIMEOUT_SECONDS
         raw_timeout = target_env.get("DMINT_WEBHOOK_TIMEOUT", "").strip()
@@ -587,6 +672,7 @@ class WebhookConfig:
             teams_url=teams,
             timeout=timeout,
             allowed_hosts=allowed_hosts,
+            secret=secret,
         )
 
 
@@ -688,7 +774,12 @@ class WebhookNotifier:
     def _dispatch_safe(self, url: str, payload: dict[str, Any], platform: str) -> None:
         try:
             valid_url = validate_webhook_url(url, allowed_hosts=self._config.allowed_hosts)
-            _post_json(valid_url, payload, timeout=self._config.timeout)
+            _post_json(
+                valid_url,
+                payload,
+                timeout=self._config.timeout,
+                secret=self._config.secret,
+            )
         except Exception as exc:
             logger.warning(
                 "Failed to dispatch %s webhook to %s: %s",

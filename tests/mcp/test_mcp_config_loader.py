@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from dmint.policy import Policy
 from dmint.mcp import (
@@ -511,6 +513,58 @@ class TestMCPConfigLoader(unittest.TestCase):
         self.assertIsNotNone(remote_cfg)
         self.assertEqual(local_cfg.transport_type, MCPTransportType.STDIO)
         self.assertEqual(remote_cfg.transport_type, MCPTransportType.STREAMABLE_HTTP)
+
+
+class TestStdioCommandValidation(unittest.TestCase):
+    """M-04: NUL/newline rejection and executable allowlisting for stdio commands."""
+
+    @staticmethod
+    def _config(command: str, args: list[str] | None = None) -> dict:
+        return {
+            "policy": {"rules": [{"tool": "local.run", "action": "execute", "effect": "allow"}]},
+            "integrations": [
+                {
+                    "integration_id": "stdio-srv",
+                    "transport": "stdio",
+                    "connection": {"command": command, "args": args or []},
+                    "tool_bindings": {"run": {"tool_name": "run", "capability": "local.run"}},
+                }
+            ],
+        }
+
+    def test_nul_and_newline_in_command_are_rejected(self) -> None:
+        for command in ("node\x00evil", "node\nevil", "node\revil"):
+            with self.subTest(command=command):
+                with patch.dict(os.environ, {"DMINT_MCP_ALLOWED_COMMANDS": ""}, clear=False):
+                    with self.assertRaises(MCPConfigurationError) as ctx:
+                        parse_protection_config(self._config(command))
+                self.assertIn("nul or newline", str(ctx.exception).lower())
+
+    def test_nul_and_newline_in_args_are_rejected(self) -> None:
+        for arg in ("safe\x00evil", "safe\nevil", "safe\revil"):
+            with self.subTest(arg=arg):
+                with patch.dict(os.environ, {"DMINT_MCP_ALLOWED_COMMANDS": ""}, clear=False):
+                    with self.assertRaises(MCPConfigurationError) as ctx:
+                        parse_protection_config(self._config("node", ["server.js", arg]))
+                self.assertIn("nul or newline", str(ctx.exception).lower())
+
+    def test_allowlist_accepts_matching_basename(self) -> None:
+        with patch.dict(os.environ, {"DMINT_MCP_ALLOWED_COMMANDS": "node,python3"}, clear=False):
+            from_path = parse_protection_config(self._config("/usr/local/bin/node"))
+            from_name = parse_protection_config(self._config("python3", ["-m", "server"]))
+        self.assertEqual(from_path.integrations[0].command, "/usr/local/bin/node")
+        self.assertEqual(from_name.integrations[0].command, "python3")
+
+    def test_allowlist_rejects_unlisted_command(self) -> None:
+        with patch.dict(os.environ, {"DMINT_MCP_ALLOWED_COMMANDS": "node,python3"}, clear=False):
+            with self.assertRaises(MCPConfigurationError) as ctx:
+                parse_protection_config(self._config("bash", ["-c", "id"]))
+        self.assertIn("dmint_mcp_allowed_commands", str(ctx.exception).lower())
+
+    def test_allowlist_is_ignored_when_unset(self) -> None:
+        with patch.dict(os.environ, {"DMINT_MCP_ALLOWED_COMMANDS": ""}, clear=False):
+            config = parse_protection_config(self._config("bash"))
+        self.assertEqual(config.integrations[0].command, "bash")
 
 
 if __name__ == "__main__":

@@ -26,6 +26,36 @@ _PUBLIC_KEY_FIELDS = frozenset({"public_key_hex", "public_key_pem", "public_key"
 _DEFAULT_APPROVAL_AUDIENCE = "dmint/dashboard/v1"
 
 
+def _command_basename(command: str) -> str:
+    """Return the executable basename for POSIX and Windows-style command paths."""
+    normalized = command.replace("\\", "/").rstrip("/")
+    return normalized.rsplit("/", 1)[-1]
+
+
+def _validate_stdio_command(command: str, args: list[str], integration_id: str) -> None:
+    """Reject control characters and enforce the optional executable allowlist."""
+    if any(char in command for char in ("\x00", "\n", "\r")):
+        raise MCPConfigurationError(
+            f"connection.command for integration '{integration_id}' must not contain NUL or newline characters"
+        )
+    for arg in args:
+        if any(char in arg for char in ("\x00", "\n", "\r")):
+            raise MCPConfigurationError(
+                f"connection.args for integration '{integration_id}' must not contain NUL or newline characters"
+            )
+
+    raw_allowlist = os.environ.get("DMINT_MCP_ALLOWED_COMMANDS", "").strip()
+    if not raw_allowlist:
+        return
+    allowed = {_command_basename(entry.strip()) for entry in raw_allowlist.split(",") if entry.strip()}
+    basename = _command_basename(command)
+    if basename not in allowed:
+        raise MCPConfigurationError(
+            f"connection.command '{basename}' for integration '{integration_id}' is not permitted by "
+            "DMINT_MCP_ALLOWED_COMMANDS"
+        )
+
+
 def _assert_no_secrets(data: Any, *, _in_tool_bindings: bool = False) -> None:
     """Scan configuration recursively to ensure no embedded secrets or credentials exist."""
     if isinstance(data, dict):
@@ -253,6 +283,7 @@ def parse_protection_config(
             cmd = conn.get("command")
             if not cmd or not isinstance(cmd, str) or not cmd.strip():
                 raise MCPConfigurationError(f"connection for integration '{integ_id}' missing valid 'command'")
+            cmd = cmd.strip()
 
             raw_args = conn.get("args", [])
             if not isinstance(raw_args, (list, tuple)):
@@ -261,6 +292,7 @@ def parse_protection_config(
                 if not isinstance(arg, str):
                     raise MCPConfigurationError(f"connection.args for integration '{integ_id}' must be strings")
                 args.append(arg)
+            _validate_stdio_command(cmd, args, integ_id)
 
             env = conn.get("env")
             if env is not None and not isinstance(env, dict):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -425,7 +427,7 @@ class TestWebhookNotifierDispatch:
         assert isinstance(req, urllib.request.Request)
         assert req.full_url == slack_url
         assert req.headers["Content-type"] == "application/json"
-        assert req.headers["User-agent"] == "dmint-webhook/2.0.8"
+        assert req.headers["User-agent"] == "dmint-webhook/2.0.9"
 
         body = json.loads(req.data.decode("utf-8"))
         assert "🛡️ Dmint Approval Required" in body["text"]
@@ -1043,3 +1045,282 @@ class TestWebhookSanitizationAndSSRF:
         finally:
             server.shutdown()
             server.server_close()
+
+
+class _FakeHTTPResponse:
+    """Minimal context-managed response for injected-opener tests."""
+
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._body = body
+        self.status = status
+        self.headers = {}
+
+    def read(self, amount: int = -1) -> bytes:
+        if amount is None or amount < 0:
+            return self._body
+        return self._body[:amount]
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> bool:
+        return False
+
+
+class _RecordingOpener:
+    def __init__(self, body: bytes = b"", status: int = 200) -> None:
+        self._body = body
+        self._status = status
+        self.calls: list[tuple[urllib.request.Request, float | None]] = []
+
+    def open(self, request: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
+        self.calls.append((request, timeout))
+        return _FakeHTTPResponse(self._body, self._status)
+
+
+class TestPinnedTLSAndRedirects:
+    """M-01/M-03: pinned TLS connects to the validated IP while preserving SNI."""
+
+    def test_build_pinned_opener_wires_pinned_handlers_and_no_redirect(self) -> None:
+        from dmint.core.webhooks import (
+            _NoRedirectHandler,
+            _PinnedHTTPHandler,
+            _PinnedHTTPSHandler,
+            _build_pinned_opener,
+        )
+
+        opener = _build_pinned_opener("93.184.216.34")
+        handler_types = {type(handler) for handler in opener.handlers}
+        assert _NoRedirectHandler in handler_types
+        assert _PinnedHTTPHandler in handler_types
+        assert _PinnedHTTPSHandler in handler_types
+
+        pinned = next(handler for handler in opener.handlers if isinstance(handler, _PinnedHTTPSHandler))
+        assert pinned._pinned_ip == "93.184.216.34"
+
+    def test_pinned_https_connection_uses_pinned_ip_but_preserves_sni(self) -> None:
+        from dmint.core.webhooks import _PinnedHTTPSConnection
+
+        context = MagicMock()
+        wrapped_socket = MagicMock()
+        context.wrap_socket.return_value = wrapped_socket
+        connection = _PinnedHTTPSConnection(
+            "hooks.example.com",
+            pinned_ip="93.184.216.34",
+            context=context,
+            timeout=5.0,
+        )
+        fake_socket = MagicMock()
+        with patch(
+            "dmint.core.webhooks.socket.create_connection",
+            return_value=fake_socket,
+        ) as create_connection:
+            connection.connect()
+
+        create_connection.assert_called_once_with(("93.184.216.34", 443), 5.0, None)
+        context.wrap_socket.assert_called_once_with(fake_socket, server_hostname="hooks.example.com")
+        assert connection.sock is wrapped_socket
+
+    def test_no_redirect_handler_rejects_3xx(self) -> None:
+        from http.client import HTTPMessage
+
+        from dmint.core.webhooks import _NoRedirectHandler
+
+        request = urllib.request.Request("https://hooks.example.com/start")
+        with pytest.raises(urllib.error.HTTPError) as raised:
+            _NoRedirectHandler().redirect_request(
+                request,
+                None,
+                302,
+                "Found",
+                HTTPMessage(),
+                "https://attacker.example/steal",
+            )
+        assert raised.value.code == 302
+        assert "Redirects are disabled" in str(raised.value.reason)
+
+
+class TestInjectableOpener:
+    """M-01: both remote policy loading and webhook POST accept an opener."""
+
+    def test_post_json_uses_injected_opener_and_hmac_headers(
+        self,
+        _hermetic_dns: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from dmint.core.webhooks import _post_json
+
+        monkeypatch.setattr("dmint.core.webhooks.time.time", lambda: 1_700_000_000)
+        opener = _RecordingOpener()
+        _post_json(
+            "https://hooks.example.com/services/test",
+            {"hello": "world"},
+            timeout=2.5,
+            secret="top-secret",
+            opener=opener,
+        )
+
+        assert len(opener.calls) == 1
+        request, timeout = opener.calls[0]
+        assert timeout == 2.5
+        assert request.full_url == "https://hooks.example.com/services/test"
+        assert request.data is not None
+        expected = hmac.new(
+            b"top-secret",
+            b"1700000000." + request.data,
+            hashlib.sha256,
+        ).hexdigest()
+        assert request.headers["X-dmint-timestamp"] == "1700000000"
+        assert request.headers["X-dmint-signature-256"] == f"sha256={expected}"
+
+    def test_post_json_omits_signature_headers_without_secret(
+        self,
+        _hermetic_dns: None,
+    ) -> None:
+        from dmint.core.webhooks import _post_json
+
+        opener = _RecordingOpener()
+        _post_json(
+            "https://hooks.example.com/services/test",
+            {"hello": "world"},
+            opener=opener,
+        )
+        request, _ = opener.calls[0]
+        assert "X-dmint-timestamp" not in request.headers
+        assert "X-dmint-signature-256" not in request.headers
+
+    def test_policy_from_url_uses_injected_opener(self) -> None:
+        from dmint.core.policy import Policy, Rule
+        from dmint.mcp.ssrf import ValidatedURL
+
+        body = Policy((Rule.allow("database", "read"),)).to_json().encode("utf-8")
+        digest = hashlib.sha256(body).hexdigest()
+        opener = _RecordingOpener(body)
+        validated = ValidatedURL(
+            "https://policy.example/policy.json",
+            pinned_ip="93.184.216.34",
+            hostname="policy.example",
+            port=443,
+        )
+        with patch("dmint.mcp.ssrf.validate_mcp_url", return_value=validated):
+            loaded = Policy.from_url(
+                "https://policy.example/policy.json",
+                expected_policy_digest=digest,
+                opener=opener,
+            )
+        assert len(loaded.rules) == 1
+        assert opener.calls[0][1] == 15.0
+
+
+class TestWebhookSignatureVerification:
+    """M-06: HMAC-SHA256 verification and replay-window enforcement."""
+
+    @staticmethod
+    def _signature(body: bytes, timestamp: int, secret: str) -> str:
+        digest = hmac.new(
+            secret.encode("utf-8"),
+            f"{timestamp}.".encode("utf-8") + body,
+            hashlib.sha256,
+        ).hexdigest()
+        return f"sha256={digest}"
+
+    def test_valid_signature_is_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from dmint.core.webhooks import verify_webhook_signature
+
+        body = b'{"event":"approval_required"}'
+        timestamp = 1_700_000_000
+        monkeypatch.setattr("dmint.core.webhooks.time.time", lambda: timestamp + 10)
+        assert verify_webhook_signature(
+            body,
+            str(timestamp),
+            self._signature(body, timestamp, "secret"),
+            "secret",
+        )
+
+    def test_tampered_body_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from dmint.core.webhooks import verify_webhook_signature
+
+        body = b'{"event":"approval_required"}'
+        timestamp = 1_700_000_000
+        monkeypatch.setattr("dmint.core.webhooks.time.time", lambda: timestamp + 10)
+        assert not verify_webhook_signature(
+            body + b" ",
+            str(timestamp),
+            self._signature(body, timestamp, "secret"),
+            "secret",
+        )
+
+    def test_wrong_secret_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from dmint.core.webhooks import verify_webhook_signature
+
+        body = b'{"event":"approval_required"}'
+        timestamp = 1_700_000_000
+        monkeypatch.setattr("dmint.core.webhooks.time.time", lambda: timestamp + 10)
+        assert not verify_webhook_signature(
+            body,
+            str(timestamp),
+            self._signature(body, timestamp, "secret"),
+            "other-secret",
+        )
+
+    def test_expired_and_future_timestamps_are_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from dmint.core.webhooks import verify_webhook_signature
+
+        body = b'{"event":"approval_required"}'
+        timestamp = 1_700_000_000
+        signature = self._signature(body, timestamp, "secret")
+
+        monkeypatch.setattr("dmint.core.webhooks.time.time", lambda: timestamp + 301)
+        assert not verify_webhook_signature(body, str(timestamp), signature, "secret")
+
+        monkeypatch.setattr("dmint.core.webhooks.time.time", lambda: timestamp - 301)
+        assert not verify_webhook_signature(body, str(timestamp), signature, "secret")
+
+    def test_malformed_headers_are_rejected(self) -> None:
+        from dmint.core.webhooks import verify_webhook_signature
+
+        body = b"{}"
+        assert not verify_webhook_signature(body, "not-a-timestamp", "sha256=deadbeef", "secret")
+        assert not verify_webhook_signature(body, "1700000000", "deadbeef", "secret")
+        assert not verify_webhook_signature(body, "1700000000", "sha256=deadbeef", "")
+
+
+class TestWebhookFingerprintAndSecretConfig:
+    """M-05/M-07: payload fingerprint display and secret loading."""
+
+    def test_approval_payloads_include_request_fingerprint_prefix(self) -> None:
+        record = _make_sample_record()
+        prefix = record.request_fingerprint[:16]
+        assert prefix in json.dumps(build_slack_payload(record))
+        assert prefix in json.dumps(build_discord_payload(record))
+        assert prefix in json.dumps(build_teams_payload(record))
+
+    def test_webhook_config_reads_direct_secret(self) -> None:
+        config = WebhookConfig.from_env({"DMINT_WEBHOOK_SECRET": "direct-secret"})
+        assert config.secret == "direct-secret"
+
+    def test_webhook_config_reads_secret_file(self, tmp_path: Any) -> None:
+        secret_file = tmp_path / "webhook-secret"
+        secret_file.write_text("file-secret\n", encoding="utf-8")
+        config = WebhookConfig.from_env({"DMINT_WEBHOOK_SECRET_FILE": str(secret_file)})
+        assert config.secret == "file-secret"
+
+    def test_webhook_config_missing_secret_file_fails_loudly(self, tmp_path: Any) -> None:
+        with pytest.raises(ValueError, match="cannot read DMINT_WEBHOOK_SECRET_FILE"):
+            WebhookConfig.from_env({"DMINT_WEBHOOK_SECRET_FILE": str(tmp_path / "missing")})
+
+    def test_notifier_passes_secret_to_post_json(self, _hermetic_dns: None) -> None:
+        record = _make_sample_record()
+        notifier = WebhookNotifier(
+            WebhookConfig(
+                slack_url="https://hooks.example.com/services/test",
+                secret="notifier-secret",
+            )
+        )
+        with patch("dmint.core.webhooks._post_json") as post_json:
+            notifier.send_approval_required(record)
+        post_json.assert_called_once()
+        assert post_json.call_args.kwargs["secret"] == "notifier-secret"

@@ -693,11 +693,12 @@ class Policy:
         expected_policy_digest: str,
         timeout: float = 15.0,
         max_bytes: int = 10 * 1024 * 1024,
+        opener: Any = None,
     ) -> "Policy":
         """Load, SSRF-verify with DNS pinning, block redirects, bound size, check digest BEFORE parsing."""
         import urllib.parse
         import urllib.request
-        from .webhooks import _NoRedirectHandler, _PinnedHTTPSHandler
+        from .webhooks import _build_pinned_opener
         from dmint.mcp.ssrf import validate_mcp_url
         from dmint.version import get_user_agent
 
@@ -720,7 +721,7 @@ class Policy:
         pinned_ip = getattr(validated, "pinned_ip", None)
         urlopen_obj = urllib.request.urlopen
         try:
-            if hasattr(urlopen_obj, "assert_called") or hasattr(urlopen_obj, "return_value"):
+            if opener is None and (hasattr(urlopen_obj, "assert_called") or hasattr(urlopen_obj, "return_value")):
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     status = getattr(resp, "status", None) or resp.getcode()
                     if status and 300 <= status < 400:
@@ -729,11 +730,8 @@ class Policy:
                         raise PolicyError(f"remote policy fetch returned HTTP {status}")
                     body_bytes = resp.read(max_bytes + 1)
             else:
-                handlers: list[Any] = [urllib.request.ProxyHandler({}), _NoRedirectHandler()]
-                if pinned_ip:
-                    handlers.append(_PinnedHTTPSHandler(pinned_ip))
-                opener = urllib.request.build_opener(*handlers)
-                with opener.open(req, timeout=timeout) as resp:
+                active_opener = opener if opener is not None else _build_pinned_opener(pinned_ip)
+                with active_opener.open(req, timeout=timeout) as resp:
                     status = getattr(resp, "status", None) or resp.getcode()
                     if status and 300 <= status < 400:
                         raise PolicyError(f"remote policy redirects are forbidden (HTTP {status})")
