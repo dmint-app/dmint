@@ -49,6 +49,10 @@ Run `dmint init --harness all` (or `dmint hook install --harness <name>`) to con
 | **Windsurf Cascade** | `windsurf` | `.windsurf/hooks.json` | `.dmint/policies/windsurf.policy.json` | `pre_run_command`, `pre_read_code`, `pre_write_code`, `pre_mcp_tool_use` (`show_output: true`), blocking via exit code `2` |
 | **Cline / Roo Code** | `cline` | `.clinerules/hooks/PreToolUse`, `.cline/hooks/PreToolUse.sh`, `.clinerules/hooks.json` | `.dmint/policies/cline.policy.json` | Executable `PreToolUse` scripts returning `{"cancel": false}` on allow and `{"cancel": true, "errorMessage": "..."}` on block |
 
+### Hook Config Integrity
+
+Installing hooks over a pre-existing harness config preserves the original file as `<config>.bak`. Every installed hook file is recorded in `.dmint/hooks_manifest.json` with its SHA-256 digest and the Dmint enforcement marker. `dmint hook status` reports an `integrity` block, and `dmint doctor` fails when a recorded config is missing, overwritten, or stripped of its `dmint hook run` marker — re-run `dmint hook install` to repair it.
+
 ---
 
 ## 2. Per-Harness Built-In Tool Inventory
@@ -76,6 +80,14 @@ Several harnesses allow an agent to batch multiple file edits or shell commands 
 - **Batch Commands (`run_commands`)**: Cline accepts `{"commands": ["git status", "rm -rf /"]}`.
 
 `dmint hook run` extracts **every** target file path or command in the batch, evaluates each against the harness's dedicated policy (checking both the native tool name and the normalized capability), and enforces the strictest decision (**`DENY` > `APPROVAL_REQUIRED` > `ALLOW`**). A denied file or command cannot be smuggled inside an otherwise benign batch call.
+
+Extraction is fail-closed. For path-bearing filesystem tools (`read_file`, `write_file`, `delete_file`, `create_directory`), a payload with no recognizable path argument is denied with `DMT_ARG_EXTRACTION_EMPTY` instead of being evaluated as the synthetic `"*"` resource, so an unrecognized key can never match a wildcard `ALLOW` rule. Declare non-standard parameter names with `DMINT_HOOK_PATH_KEYS` (comma-separated):
+
+```bash
+export DMINT_HOOK_PATH_KEYS=target,absolute_path
+```
+
+Malformed or unknown hook envelopes are denied with `DMT_HOOK_PAYLOAD_INVALID` across all harnesses rather than falling through to a permissive default.
 
 ---
 
@@ -121,7 +133,7 @@ For a manual invocation:
 dmint hook run --harness claude-code --mode shadow < payload.json
 ```
 
-`dmint hook run` still resolves symlinks, expands batch patches and commands, and evaluates the dedicated harness policy. The difference is that would-be `DENY` and `APPROVAL_REQUIRED` outcomes are recorded with `shadow_would_block: true` and the hook allows the call to proceed.
+`dmint hook run` still resolves symlinks, expands batch patches and commands, and evaluates the dedicated harness policy. The difference is that would-be `DENY` and `APPROVAL_REQUIRED` outcomes are recorded with `shadow_would_block: true` and the hook allows the call to proceed. Every shadow-mode evaluation prints `[DMINT SHADOW MODE - NOT BLOCKING]` to stderr so it is unmistakable that enforcement is off.
 
 ### Phase 2: Review what would have been blocked
 
@@ -141,7 +153,7 @@ dmint logs --verify
 
 ### Phase 3: Learn and verify a least-privilege policy
 
-`dmint learn-policy` reads the observed audit events and emits a starter policy. Safe read-only operations become scoped `ALLOW` rules, mutating operations become `APPROVAL_REQUIRED`, and destructive commands or secret paths are never learned as `ALLOW` (they are emitted as explicit `DENY` rules).
+`dmint learn-policy` reads the observed audit events and emits a starter policy. Safe read-only operations become scoped `ALLOW` rules, mutating operations become `APPROVAL_REQUIRED`, and destructive commands or secret paths are never learned as `ALLOW` (they are emitted as explicit `DENY` rules). Events recorded with `shadow_would_block: true` are never promoted to `ALLOW` rules: they describe what enforcement *would* have done, not evidence that the action is safe.
 
 ```bash
 # Synthesize a candidate policy without touching the active policy.json:

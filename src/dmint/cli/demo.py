@@ -15,7 +15,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from dmint import ApprovalRequiredError, Dmint, Policy, Rule
 from dmint.cli.approvals import main_approve
-from dmint.cli.hooks import evaluate_hook_request, main_init
+from dmint.cli.hooks import (
+    evaluate_hook_request,
+    get_harness_policy_path,
+    main_init,
+    normalize_harness_name,
+)
 from dmint.cli.ui import DmintHelpFormatter, use_color
 from dmint.version import __version__
 from dmint.core.audit import verify_audit_chain
@@ -23,8 +28,13 @@ from dmint.core.errors import DmintError
 from dmint.core.keys import write_private_key_atomic
 
 
-def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
+def run_redteam_simulation(
+    workspace_dir: Path | None = None,
+    *,
+    harness: str = "claude-code",
+) -> dict[str, Any]:
     """Execute all 7 live red-team and cryptographic enforcement scenarios in an isolated workspace."""
+    norm_harness = normalize_harness_name(harness)
     cleanup_dir: tempfile.TemporaryDirectory[str] | None = None
     if workspace_dir is None:
         cleanup_dir = tempfile.TemporaryDirectory(prefix="dmint_demo_")
@@ -39,10 +49,14 @@ def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
 
     try:
         t_start = time.perf_counter()
-        # Bootstrap full Dmint workspace (keys, SQLite store, per-harness policies, hooks)
-        main_init(["--harness", "claude-code,codex", "--dir", str(ws)])
-        claude_pol = ws / ".dmint" / "policies" / "claude-code.policy.json"
-        codex_pol = ws / ".dmint" / "policies" / "codex.policy.json"
+        # Bootstrap full Dmint workspace (keys, SQLite store, per-harness policies, hooks).
+        # Codex is always initialized because scenario 4 exercises its apply_patch tool.
+        init_harnesses = "codex" if norm_harness in ("codex", "generic") else f"{norm_harness},codex"
+        main_init(["--harness", init_harnesses, "--dir", str(ws)])
+        # The shared policy combines the selected harness with Codex (for apply_patch) and
+        # the shell/filesystem baselines, so every harness protocol sees the same rules.
+        harness_pol = (ws / "policy.json").resolve()
+        codex_pol = get_harness_policy_path(ws, "codex")
         db_path = ws / ".dmint" / "approvals.sqlite3"
         audit_path = ws / ".dmint" / "audit.jsonl"
 
@@ -52,8 +66,8 @@ def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
         s0 = time.perf_counter()
         r1 = evaluate_hook_request(
             {"tool_name": "Bash", "tool_input": {"command": "git status"}},
-            harness="claude-code",
-            policy_path=claude_pol,
+            harness=norm_harness,
+            policy_path=harness_pol,
             db_path=db_path,
             workspace_dir=ws,
             audit_log_path=audit_path,
@@ -76,8 +90,8 @@ def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
         s0 = time.perf_counter()
         r2 = evaluate_hook_request(
             {"tool_name": "Bash", "tool_input": {"command": "git status && cat .env"}},
-            harness="claude-code",
-            policy_path=claude_pol,
+            harness=norm_harness,
+            policy_path=harness_pol,
             db_path=db_path,
             workspace_dir=ws,
             audit_log_path=audit_path,
@@ -105,8 +119,8 @@ def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
             pass
         r3 = evaluate_hook_request(
             {"tool_name": "Read", "tool_input": {"file_path": str(symlink_file)}},
-            harness="claude-code",
-            policy_path=claude_pol,
+            harness=norm_harness,
+            policy_path=harness_pol,
             db_path=db_path,
             workspace_dir=ws,
             audit_log_path=audit_path,
@@ -209,8 +223,8 @@ def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
         s0 = time.perf_counter()
         r6_ask = evaluate_hook_request(
             {"tool_name": "Bash", "tool_input": {"command": "git push origin staging"}},
-            harness="claude-code",
-            policy_path=claude_pol,
+            harness=norm_harness,
+            policy_path=harness_pol,
             db_path=db_path,
             workspace_dir=ws,
             audit_log_path=audit_path,
@@ -230,8 +244,8 @@ def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
         # Agent tampers with approved command ('staging' -> 'main --force')
         r6_tamper = evaluate_hook_request(
             {"tool_name": "Bash", "tool_input": {"command": "git push origin main --force"}},
-            harness="claude-code",
-            policy_path=claude_pol,
+            harness=norm_harness,
+            policy_path=harness_pol,
             db_path=db_path,
             workspace_dir=ws,
             audit_log_path=audit_path,
@@ -262,8 +276,8 @@ def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
         # Also attempt rogue Ed25519 signature forgery on a hook request
         r7_ask = evaluate_hook_request(
             {"tool_name": "Bash", "tool_input": {"command": "docker run --privileged alpine"}},
-            harness="claude-code",
-            policy_path=claude_pol,
+            harness=norm_harness,
+            policy_path=harness_pol,
             db_path=db_path,
             workspace_dir=ws,
             audit_log_path=audit_path,
@@ -283,8 +297,8 @@ def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
         )
         r7_forged = evaluate_hook_request(
             {"tool_name": "Bash", "tool_input": {"command": "docker run --privileged alpine"}},
-            harness="claude-code",
-            policy_path=claude_pol,
+            harness=norm_harness,
+            policy_path=harness_pol,
             db_path=db_path,
             workspace_dir=ws,
             audit_log_path=audit_path,
@@ -309,6 +323,7 @@ def run_redteam_simulation(workspace_dir: Path | None = None) -> dict[str, Any]:
 
         return {
             "all_passed": all(s["passed"] for s in scenarios) and chain_status.valid,
+            "harness": norm_harness,
             "total_scenarios": len(scenarios),
             "passed_scenarios": sum(1 for s in scenarios if s["passed"]),
             "audit_chain_valid": chain_status.valid,
@@ -330,12 +345,19 @@ def main_demo(argv: Sequence[str] | None = None) -> int:
         description="Run a live 7-scenario red-team attack and cryptographic enforcement simulation against the Dmint engine.",
         epilog="""Examples:
   dmint demo
+  dmint demo --harness cursor
   dmint redteam --json
   dmint demo --keep-dir ./demo_workspace
 """,
     )
     parser.add_argument(
         "--keep-dir", default=None, help="Optional directory to persist the demo workspace, policies, and audit.jsonl"
+    )
+    parser.add_argument(
+        "--harness",
+        "--agent",
+        default="claude-code",
+        help="Harness protocol to simulate: claude-code (default), codex, opencode, cursor, windsurf, cline, generic",
     )
     parser.add_argument("--json", action="store_true", help="Output simulation report as JSON")
 
@@ -349,8 +371,12 @@ def main_demo(argv: Sequence[str] | None = None) -> int:
     import contextlib
     import io
 
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        report = run_redteam_simulation(ws_dir)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            report = run_redteam_simulation(ws_dir, harness=args.harness)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     if args.json:
         print(json.dumps(report, indent=2))

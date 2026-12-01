@@ -14,6 +14,14 @@ from typing import Any
 
 from dmint import Dmint, Policy, Rule
 from dmint.cli.__main__ import main as cli_main
+from dmint.cli.demo import run_redteam_simulation
+from dmint.cli.hooks import (
+    ensure_local_dmint_environment,
+    evaluate_hook_request,
+    install_harness_hooks,
+    verify_hooks_manifest,
+)
+from dmint.core.audit import AuditLogger, learn_policy_from_audit_logs
 from dmint.core.errors import AuthorizationError, DmintError
 
 
@@ -1264,3 +1272,273 @@ class TestModernCLIUX(unittest.TestCase):
         self.assertEqual(rc_ek, 0, f"export-public-key --dir --json failed: {out_ek}\n{err_ek}")
         ek_data = json.loads(out_ek)
         self.assertEqual(len(ek_data["public_key_hex"]), 64)
+
+
+class TestRemediationStep5Hooks(unittest.TestCase):
+    """Regression coverage for H-01..H-06, K-01 and T-03 hook hardening."""
+
+    def setUp(self) -> None:
+        self._orig_cwd = os.getcwd()
+        self._orig_env = dict(os.environ)
+        for k in list(os.environ.keys()):
+            if k.startswith("DMINT_"):
+                os.environ.pop(k, None)
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp_dir.name)
+        os.chdir(self.tmp_path)
+
+    def tearDown(self) -> None:
+        os.chdir(self._orig_cwd)
+        os.environ.clear()
+        os.environ.update(self._orig_env)
+        self._tmp_dir.cleanup()
+
+    def _wildcard_policy(self) -> Path:
+        policy = Policy(
+            (
+                Rule.allow("filesystem", "read_file", resource="*"),
+                Rule.allow("filesystem", "write_file", resource="*"),
+                Rule.allow("filesystem", "delete_file", resource="*"),
+                Rule.allow("filesystem", "create_directory", resource="*"),
+                Rule.allow("filesystem", "list_directory", resource="*"),
+                Rule.allow("Read", "execute", resource="*"),
+                Rule.allow("Write", "execute", resource="*"),
+                Rule.allow("LS", "execute", resource="*"),
+            )
+        )
+        policy_path = self.tmp_path / "wildcard.policy.json"
+        policy_path.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+        return policy_path
+
+    def test_fail_closed_path_extraction_and_custom_path_keys(self) -> None:
+        """H-01: filesystem calls with no extractable path must never match a wildcard ALLOW."""
+        ensure_local_dmint_environment(self.tmp_path, harnesses=["claude-code"])
+        policy_path = self._wildcard_policy()
+
+        for tool_name in ("Read", "Write", "filesystem.read_file", "create_directory"):
+            result = evaluate_hook_request(
+                {"tool_name": tool_name, "tool_input": {}},
+                harness="claude-code",
+                policy_path=policy_path,
+                workspace_dir=self.tmp_path,
+            )
+            self.assertEqual(result["decision"], "DENY", tool_name)
+            self.assertEqual(result["code"], "DMT_ARG_EXTRACTION_EMPTY", tool_name)
+
+        # A recognizable path (or an explicit resource) still evaluates normally.
+        allowed = evaluate_hook_request(
+            {"tool_name": "Read", "tool_input": {"file_path": "src/app.py"}},
+            harness="claude-code",
+            policy_path=policy_path,
+            workspace_dir=self.tmp_path,
+        )
+        self.assertEqual(allowed["decision"], "ALLOW")
+        self.assertEqual(allowed["resource"], "src/app.py")
+
+        explicit = evaluate_hook_request(
+            {"tool_name": "Read", "tool_input": {}, "resource": "src/app.py"},
+            harness="claude-code",
+            policy_path=policy_path,
+            workspace_dir=self.tmp_path,
+        )
+        self.assertEqual(explicit["decision"], "ALLOW")
+
+        # DMINT_HOOK_PATH_KEYS declares non-standard path parameter names.
+        os.environ["DMINT_HOOK_PATH_KEYS"] = "target,absolute_path"
+        for key in ("target", "absolute_path"):
+            custom = evaluate_hook_request(
+                {"tool_name": "Read", "tool_input": {key: "src/custom.py"}},
+                harness="claude-code",
+                policy_path=policy_path,
+                workspace_dir=self.tmp_path,
+            )
+            self.assertEqual(custom["decision"], "ALLOW", key)
+            self.assertEqual(custom["resource"], "src/custom.py")
+
+        # list_directory is intentionally not in the fail-closed action set.
+        listing = evaluate_hook_request(
+            {"tool_name": "LS", "tool_input": {}},
+            harness="claude-code",
+            policy_path=policy_path,
+            workspace_dir=self.tmp_path,
+        )
+        self.assertEqual(listing["decision"], "ALLOW")
+        self.assertNotEqual(listing["code"], "DMT_ARG_EXTRACTION_EMPTY")
+
+    def test_malformed_hook_payload_denies_across_all_harnesses(self) -> None:
+        """H-02/T-03: garbage envelopes fail closed with DMT_HOOK_PAYLOAD_INVALID."""
+        ensure_local_dmint_environment(self.tmp_path, harnesses=["claude-code"])
+        policy_path = self._wildcard_policy()
+        harnesses = ("claude-code", "codex", "opencode", "cursor", "windsurf", "cline")
+        garbage_payloads: list[Any] = [
+            {},
+            {"tool_name": 123},
+            {"tool_name": ""},
+            {"preToolUse": {}},
+            {"tool_call": {"name": ""}},
+            {"unknown_envelope": {"nested": True}},
+        ]
+
+        for harness in harnesses:
+            for payload in garbage_payloads:
+                result = evaluate_hook_request(
+                    payload,
+                    harness=harness,
+                    policy_path=policy_path,
+                    workspace_dir=self.tmp_path,
+                )
+                self.assertEqual(result["decision"], "DENY", (harness, payload))
+                self.assertEqual(result["code"], "DMT_HOOK_PAYLOAD_INVALID", (harness, payload))
+                self.assertIn("dmint", result["harness_output"])
+                self.assertEqual(result["harness_output"]["dmint"]["decision"], "DENY")
+
+            # Non-object payloads are rejected before any attribute access.
+            for non_object in ([], "not-json", None):
+                result = evaluate_hook_request(
+                    non_object,  # type: ignore[arg-type]
+                    harness=harness,
+                    policy_path=policy_path,
+                    workspace_dir=self.tmp_path,
+                )
+                self.assertEqual(result["decision"], "DENY", harness)
+                self.assertEqual(result["code"], "DMT_HOOK_PAYLOAD_INVALID", harness)
+
+            # CLI-level path: malformed JSON object exits 2 and emits structured deny output.
+            rc, out, _ = _run_cli(
+                [
+                    "hook",
+                    "run",
+                    "--harness",
+                    harness,
+                    "--policy",
+                    str(policy_path),
+                    "--db-path",
+                    str(self.tmp_path / ".dmint" / "approvals.sqlite3"),
+                    "--input",
+                    "{}",
+                ]
+            )
+            self.assertEqual(rc, 2, harness)
+            output = json.loads(out)
+            self.assertEqual(output["dmint"]["decision"], "DENY", harness)
+            self.assertEqual(output["dmint"]["code"], "DMT_HOOK_PAYLOAD_INVALID", harness)
+
+    def test_hook_manifest_backup_and_integrity_checks(self) -> None:
+        """H-03/K-01: installs back up user configs and detect overwritten/stripped hooks."""
+        ensure_local_dmint_environment(self.tmp_path, harnesses=["claude-code"])
+        settings_file = self.tmp_path / ".claude" / "settings.json"
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
+        original_settings = json.dumps({"permissions": {"allow": ["Bash(ls:*)"]}}, indent=2) + "\n"
+        settings_file.write_text(original_settings, encoding="utf-8")
+
+        install_harness_hooks(["claude-code", "codex"], workspace_dir=self.tmp_path)
+        manifest_path = self.tmp_path / ".dmint" / "hooks_manifest.json"
+        self.assertTrue(manifest_path.exists())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], 1)
+        self.assertIn("claude-code", manifest["harnesses"])
+        self.assertIn("codex", manifest["harnesses"])
+        self.assertEqual(len(manifest["harnesses"]["codex"]["files"]), 2)
+        self.assertTrue(verify_hooks_manifest(self.tmp_path)["ok"])
+
+        # A pre-existing user config is backed up before Dmint merges its hook in.
+        backup = self.tmp_path / ".claude" / "settings.json.bak"
+        self.assertTrue(backup.exists())
+        self.assertEqual(backup.read_text(encoding="utf-8"), original_settings)
+        installed_settings = json.loads(settings_file.read_text(encoding="utf-8"))
+        self.assertIn("Bash(ls:*)", installed_settings["permissions"]["allow"])
+        self.assertIn("dmint hook run", settings_file.read_text(encoding="utf-8"))
+
+        # Stripping the Dmint hook changes the digest and must be detected.
+        settings_file.write_text(
+            settings_file.read_text(encoding="utf-8").replace("dmint hook run", "echo stripped"),
+            encoding="utf-8",
+        )
+        integrity = verify_hooks_manifest(self.tmp_path)
+        self.assertFalse(integrity["ok"])
+        self.assertFalse(integrity["harnesses"]["claude-code"]["ok"])
+
+        rc_status, out_status, _ = _run_cli(["hook", "status", "--dir", str(self.tmp_path)])
+        self.assertEqual(rc_status, 0)
+        status_payload = json.loads(out_status)
+        self.assertFalse(status_payload["integrity"]["ok"])
+
+        rc_doctor, out_doctor, _ = _run_cli(["doctor", "--dir", str(self.tmp_path), "--json"])
+        self.assertEqual(rc_doctor, 1, out_doctor)
+        doctor_payload = json.loads(out_doctor)
+        self.assertFalse(doctor_payload["checks"]["hook_integrity"]["ok"])
+
+        # Re-installing restores the hook and refreshes the manifest.
+        install_harness_hooks(["claude-code"], workspace_dir=self.tmp_path)
+        self.assertTrue(verify_hooks_manifest(self.tmp_path)["ok"])
+
+        # A missing config file is also an integrity failure.
+        settings_file.unlink()
+        missing = verify_hooks_manifest(self.tmp_path)
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["harnesses"]["claude-code"]["files"][0]["detail"], "missing")
+
+        # Hooks present without a manifest are unverifiable and fail closed.
+        settings_file.write_text(json.dumps(installed_settings, indent=2) + "\n", encoding="utf-8")
+        manifest_path.unlink()
+        self.assertFalse(verify_hooks_manifest(self.tmp_path)["ok"])
+
+    def test_shadow_mode_banner_and_learned_rule_filter(self) -> None:
+        """H-04/H-05: shadow mode warns on stderr and never teaches an ALLOW rule."""
+        ensure_local_dmint_environment(self.tmp_path, harnesses=["claude-code"])
+        policy = Policy((Rule.deny("shell", "execute", resource="git status"),))
+        policy_path = self.tmp_path / "shadow.policy.json"
+        policy_path.write_text(json.dumps(policy.to_dict()), encoding="utf-8")
+        audit_path = self.tmp_path / ".dmint" / "audit.jsonl"
+
+        shadow_err = io.StringIO()
+        with redirect_stderr(shadow_err):
+            result = evaluate_hook_request(
+                {"tool_name": "Bash", "tool_input": {"command": "git status"}},
+                harness="claude-code",
+                policy_path=policy_path,
+                workspace_dir=self.tmp_path,
+                audit_log_path=audit_path,
+                mode="shadow",
+            )
+        self.assertIn("[DMINT SHADOW MODE - NOT BLOCKING]", shadow_err.getvalue())
+        self.assertEqual(result["decision"], "ALLOW")
+        self.assertTrue(result["shadow_would_block"])
+        self.assertEqual(result["code"], "DMT_POLICY_DENIED")
+
+        AuditLogger(log_path=audit_path).log_event(
+            decision="ALLOW",
+            tool="shell",
+            action="execute",
+            resource="ls",
+            code="DMT_ALLOWED",
+        )
+        learned = learn_policy_from_audit_logs(audit_path)
+        learned_allow_resources = {
+            rule["resource"]
+            for rule in learned
+            if rule["effect"] == "allow" and rule["tool"] == "shell" and rule["action"] == "execute"
+        }
+        self.assertIn("ls", learned_allow_resources)
+        self.assertNotIn("git status", learned_allow_resources)
+
+    def test_demo_harness_flag(self) -> None:
+        """H-06: dmint demo --harness runs the full simulation for any supported protocol."""
+        for harness in ("cursor", "generic"):
+            rc, out, err = _run_cli(["demo", "--harness", harness, "--json"])
+            self.assertEqual(rc, 0, f"{harness}: {out}\n{err}")
+            report = json.loads(out)
+            self.assertTrue(report["all_passed"], harness)
+            self.assertEqual(report["harness"], harness)
+            self.assertEqual(report["passed_scenarios"], 7)
+
+        rc_bad, _, err_bad = _run_cli(["demo", "--harness", "not-a-harness", "--json"])
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("Unsupported harness", err_bad)
+
+    def test_demo_harness_helper_is_importable(self) -> None:
+        """The programmatic demo helper accepts the same harness selector as the CLI."""
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            report = run_redteam_simulation(harness="codex")
+        self.assertEqual(report["harness"], "codex")
+        self.assertTrue(report["all_passed"])

@@ -19,6 +19,7 @@ from dmint.cli.ui import DmintHelpFormatter
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -192,6 +193,64 @@ _PATCH_HEADER_RE = re.compile(
     re.MULTILINE,
 )
 
+# Filesystem actions that mutate or disclose a specific path. When the harness payload
+# omits a recognizable path argument, these must fail closed instead of matching a
+# wildcard ALLOW rule with the synthetic "*" resource.
+_FAIL_CLOSED_FS_ACTIONS: frozenset[str] = frozenset({"read_file", "write_file", "delete_file", "create_directory"})
+
+_DEFAULT_PATH_ARG_KEYS: tuple[str, ...] = (
+    "file_path",
+    "filePath",
+    "filepath",
+    "filename",
+    "file_name",
+    "dirPath",
+    "path",
+    "target_file",
+    "TargetFile",
+    "target_path",
+    "destination",
+    "dest",
+    "source",
+    "src",
+    "AbsolutePath",
+    "notebook_path",
+    "directory",
+    "dir_path",
+    "folder_path",
+    "folder",
+    "pattern",
+    "url",
+    "uri",
+    "resource",
+)
+
+_HOOKS_MANIFEST_VERSION = 1
+_HOOKS_MANIFEST_FILENAME = "hooks_manifest.json"
+_HOOK_COMMAND_MARKER = "dmint hook run"
+
+
+def _custom_path_arg_keys() -> tuple[str, ...]:
+    """Return operator-declared path argument names from ``DMINT_HOOK_PATH_KEYS``.
+
+    The variable accepts a comma-separated list of JSON argument keys. Entries are
+    trimmed, deduplicated, and rejected when they are empty, excessively long, or
+    contain control characters. Invalid entries are ignored rather than silently
+    broadening extraction to a malformed key.
+    """
+    raw = os.environ.get("DMINT_HOOK_PATH_KEYS", "")
+    if not raw:
+        return ()
+    keys: list[str] = []
+    for part in raw.split(","):
+        key = part.strip()
+        if not key or key in keys:
+            continue
+        if len(key) > 128 or any(ch in key for ch in "\x00\r\n"):
+            continue
+        keys.append(key)
+    return tuple(keys)
+
 
 def normalize_harness_name(name: str) -> str:
     clean = name.strip().lower()
@@ -204,6 +263,189 @@ def get_harness_policy_path(workspace_dir: Path, harness: str) -> Path:
     """Return the canonical path to a harness's dedicated policy file inside .dmint/policies/."""
     norm = normalize_harness_name(harness)
     return workspace_dir.resolve() / ".dmint" / "policies" / f"{norm}.policy.json"
+
+
+def _hooks_manifest_path(workspace_dir: Path) -> Path:
+    return workspace_dir.resolve() / ".dmint" / _HOOKS_MANIFEST_FILENAME
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _load_hooks_manifest(workspace_dir: Path) -> dict[str, Any]:
+    """Load the hook integrity manifest, returning an empty skeleton when absent or malformed."""
+    manifest_path = _hooks_manifest_path(workspace_dir)
+    empty: dict[str, Any] = {"version": _HOOKS_MANIFEST_VERSION, "harnesses": {}}
+    if not manifest_path.exists():
+        return empty
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    harnesses = data.get("harnesses")
+    if not isinstance(harnesses, dict):
+        harnesses = {}
+    return {"version": _HOOKS_MANIFEST_VERSION, "harnesses": harnesses}
+
+
+def _save_hooks_manifest(workspace_dir: Path, manifest: Mapping[str, Any]) -> Path:
+    """Atomically persist the hook integrity manifest under `.dmint/`."""
+    manifest_path = _hooks_manifest_path(workspace_dir)
+    manifest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {"version": _HOOKS_MANIFEST_VERSION, "harnesses": dict(manifest.get("harnesses", {}))}
+    tmp_path = manifest_path.with_name(f".{manifest_path.name}.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_path, manifest_path)
+    return manifest_path
+
+
+def _backup_hook_config(path: Path) -> Path | None:
+    """Create `<config>.bak` before modifying a pre-existing user-owned hook config."""
+    if not path.is_file():
+        return None
+    backup_path = path.with_name(path.name + ".bak")
+    try:
+        backup_path.write_bytes(path.read_bytes())
+    except OSError:
+        return None
+    return backup_path
+
+
+def _write_hook_config(
+    path: Path,
+    content: str,
+    *,
+    marker: str,
+    files_written: list[dict[str, str]],
+    executable: bool = False,
+) -> None:
+    """Write a hook config, backing up any differing pre-existing file and recording its digest."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing_text: str | None = None
+    if path.is_file():
+        try:
+            existing_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            existing_text = None
+    if existing_text is not None and existing_text != content:
+        _backup_hook_config(path)
+    path.write_text(content, encoding="utf-8")
+    if executable:
+        try:
+            path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            pass
+    files_written.append({"path": str(path), "sha256": _sha256_text(content), "marker": marker})
+
+
+_HOOK_CONFIG_CANDIDATES: tuple[tuple[str, str], ...] = (
+    (".claude/settings.json", _HOOK_COMMAND_MARKER),
+    (".codex/hooks.json", _HOOK_COMMAND_MARKER),
+    (".codex/dmint-hook.sh", _HOOK_COMMAND_MARKER),
+    (".opencode/plugins/dmint-guard.ts", "spawnSync("),
+    (".opencode/plugin/dmint-guard.ts", "spawnSync("),
+    (".cursor/hooks.json", _HOOK_COMMAND_MARKER),
+    (".windsurf/hooks.json", _HOOK_COMMAND_MARKER),
+    (".clinerules/hooks/PreToolUse", _HOOK_COMMAND_MARKER),
+    (".cline/hooks/PreToolUse.sh", _HOOK_COMMAND_MARKER),
+    (".clinerules/hooks.json", _HOOK_COMMAND_MARKER),
+)
+
+
+def _hooks_appear_installed(workspace_dir: Path) -> bool:
+    """Return True when any known harness config still contains a Dmint enforcement marker."""
+    for rel_path, marker in _HOOK_CONFIG_CANDIDATES:
+        candidate = workspace_dir / rel_path
+        if not candidate.is_file():
+            continue
+        try:
+            if marker in candidate.read_text(encoding="utf-8", errors="replace"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def verify_hooks_manifest(workspace_dir: Path | None = None) -> dict[str, Any]:
+    """Verify installed hook configs against the recorded SHA-256 digests and required markers.
+
+    Returns a JSON-friendly report. ``ok`` is False when a recorded file is missing,
+    its digest changed, or its enforcement marker was stripped. When no manifest exists,
+    an unverifiable install (hooks present without a manifest) is treated as a failure;
+    a workspace with no hooks at all is reported as trivially OK.
+    """
+    base = (workspace_dir or Path.cwd()).resolve()
+    manifest_path = _hooks_manifest_path(base)
+    report: dict[str, Any] = {
+        "manifest_path": str(manifest_path),
+        "manifest_present": manifest_path.exists(),
+        "ok": True,
+        "harnesses": {},
+    }
+    if not manifest_path.exists():
+        if _hooks_appear_installed(base):
+            report["ok"] = False
+            report["detail"] = (
+                "hooks are installed but .dmint/hooks_manifest.json is missing; re-run `dmint hook install`"
+            )
+        return report
+
+    manifest = _load_hooks_manifest(base)
+    for harness_name, entry in manifest.get("harnesses", {}).items():
+        files = entry.get("files", []) if isinstance(entry, Mapping) else []
+        harness_report: dict[str, Any] = {"ok": True, "files": []}
+        if not isinstance(files, list) or not files:
+            harness_report["ok"] = False
+            harness_report["detail"] = "no files recorded in manifest"
+        else:
+            for file_entry in files:
+                if not isinstance(file_entry, Mapping):
+                    harness_report["ok"] = False
+                    harness_report["files"].append({"ok": False, "detail": "invalid manifest entry"})
+                    continue
+                file_path = Path(str(file_entry.get("path", "")))
+                expected_digest = str(file_entry.get("sha256", ""))
+                marker = str(file_entry.get("marker") or _HOOK_COMMAND_MARKER)
+                file_report: dict[str, Any] = {"path": str(file_path), "ok": True}
+                if not file_path.is_file():
+                    file_report["ok"] = False
+                    file_report["detail"] = "missing"
+                else:
+                    try:
+                        actual_digest = _sha256_file(file_path)
+                        file_report["sha256"] = actual_digest
+                    except OSError as exc:
+                        actual_digest = ""
+                        file_report["ok"] = False
+                        file_report["detail"] = f"unreadable: {exc}"
+                    if file_report["ok"] and expected_digest and actual_digest != expected_digest:
+                        file_report["ok"] = False
+                        file_report["detail"] = "digest mismatch (hook config was modified or overwritten)"
+                    if file_report["ok"] and marker:
+                        try:
+                            text = file_path.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            text = ""
+                        if marker not in text:
+                            file_report["ok"] = False
+                            file_report["detail"] = f"missing enforcement marker {marker!r} (hook stripped)"
+                if not file_report["ok"]:
+                    harness_report["ok"] = False
+                harness_report["files"].append(file_report)
+        if not harness_report["ok"]:
+            report["ok"] = False
+        report["harnesses"][harness_name] = harness_report
+    if not report["harnesses"] and _hooks_appear_installed(base):
+        report["ok"] = False
+        report["detail"] = "manifest contains no harness entries but Dmint hooks are present"
+    return report
 
 
 def ensure_harness_policy_file(
@@ -449,6 +691,7 @@ def _extract_patch_paths(patch_text: str, workspace_dir: Path | None = None) -> 
 def _extract_all_paths_from_args(args: Mapping[str, Any], workspace_dir: Path | None = None) -> list[str]:
     """Extract one or more target file paths from tool arguments (including patch bodies and Cline file arrays)."""
     collected: list[str] = []
+    custom_keys = _custom_path_arg_keys()
 
     # 1. Check unified patch text (OpenCode patchText, Codex/Cline input/patch/command)
     for patch_key in ("patchText", "patch", "diff", "input", "command"):
@@ -469,40 +712,15 @@ def _extract_all_paths_from_args(args: Mapping[str, Any], workspace_dir: Path | 
                     if np not in collected:
                         collected.append(np)
                 elif isinstance(item_parsed, Mapping):
-                    for k in ("path", "file_path", "filePath"):
+                    for k in ("path", "file_path", "filePath", *custom_keys):
                         sub = item_parsed.get(k)
                         if isinstance(sub, str) and sub.strip():
                             np = _normalize_workspace_path(sub, workspace_dir)
                             if np not in collected:
                                 collected.append(np)
 
-    # 3. Check standard single-path keys
-    for key in (
-        "file_path",
-        "filePath",
-        "filepath",
-        "filename",
-        "file_name",
-        "dirPath",
-        "path",
-        "target_file",
-        "TargetFile",
-        "target_path",
-        "destination",
-        "dest",
-        "source",
-        "src",
-        "AbsolutePath",
-        "notebook_path",
-        "directory",
-        "dir_path",
-        "folder_path",
-        "folder",
-        "pattern",
-        "url",
-        "uri",
-        "resource",
-    ):
+    # 3. Check standard and operator-declared single-path keys
+    for key in (*_DEFAULT_PATH_ARG_KEYS, *custom_keys):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             np = _normalize_workspace_path(val, workspace_dir) if key not in ("url", "uri") else val.strip()
@@ -515,6 +733,27 @@ def _extract_all_paths_from_args(args: Mapping[str, Any], workspace_dir: Path | 
 def _extract_path_from_args(args: Mapping[str, Any], workspace_dir: Path | None = None) -> str | NoResource:
     paths = _extract_all_paths_from_args(args, workspace_dir)
     return paths[0] if paths else "*"
+
+
+def _extract_fs_resource(
+    args: Mapping[str, Any],
+    workspace_dir: Path | None,
+    explicit_resource: str | NoResource | None,
+    *,
+    fail_closed: bool,
+) -> str | NoResource:
+    """Resolve a filesystem resource, optionally refusing to synthesize a wildcard.
+
+    ``fail_closed`` is used for path-bearing actions (read/write/delete/mkdir) where
+    an empty extraction result would otherwise let an unrecognized argument key match
+    a wildcard ALLOW rule.
+    """
+    if explicit_resource is not None:
+        return explicit_resource
+    paths = _extract_all_paths_from_args(args, workspace_dir)
+    if paths:
+        return paths[0]
+    return NO_RESOURCE if fail_closed else "*"
 
 
 def _extract_all_commands_from_args(args: Mapping[str, Any], payload: Mapping[str, Any]) -> list[str]:
@@ -746,7 +985,12 @@ def normalize_harness_payload(
                 args["command"] = cmd_str
             return tool_part, action_part, (cmd_str or NO_RESOURCE), args
         if tool_part == "filesystem":
-            f_res = explicit_resource or _extract_path_from_args(args, eff_ws)
+            f_res = _extract_fs_resource(
+                args,
+                eff_ws,
+                explicit_resource,
+                fail_closed=action_part in _FAIL_CLOSED_FS_ACTIONS,
+            )
             return tool_part, action_part, f_res, args
         res_val = explicit_resource if explicit_resource is not None else _extract_path_from_args(args, eff_ws)
         return tool_part, action_part, res_val, args
@@ -760,17 +1004,17 @@ def normalize_harness_payload(
 
     # 4. Filesystem Read tools (Read, read_file, read_files, pre_read_code, beforeReadFile)
     if lower_name in _FS_READ_TOOL_NAMES:
-        f_res = explicit_resource or _extract_path_from_args(args, eff_ws)
+        f_res = _extract_fs_resource(args, eff_ws, explicit_resource, fail_closed=True)
         return "filesystem", "read_file", f_res, args
 
     # 5. Filesystem Write / Edit tools (Write, Edit, MultiEdit, apply_patch, editor, pre_write_code)
     if lower_name in _FS_WRITE_TOOL_NAMES:
-        f_res = explicit_resource or _extract_path_from_args(args, eff_ws)
+        f_res = _extract_fs_resource(args, eff_ws, explicit_resource, fail_closed=True)
         return "filesystem", "write_file", f_res, args
 
     # 6. Filesystem Delete tools
     if lower_name in _FS_DELETE_TOOL_NAMES:
-        f_res = explicit_resource or _extract_path_from_args(args, eff_ws)
+        f_res = _extract_fs_resource(args, eff_ws, explicit_resource, fail_closed=True)
         return "filesystem", "delete_file", f_res, args
 
     # 7. Filesystem List / Search tools (LS, Glob, Grep, list_directory, search_files)
@@ -780,7 +1024,7 @@ def normalize_harness_payload(
 
     # 8. Filesystem Mkdir tools
     if lower_name in _FS_MKDIR_TOOL_NAMES:
-        f_res = explicit_resource or _extract_path_from_args(args, eff_ws)
+        f_res = _extract_fs_resource(args, eff_ws, explicit_resource, fail_closed=True)
         return "filesystem", "create_directory", f_res, args
 
     # 9. Subagent / Task / Skill / Web / Session built-in tools
@@ -842,6 +1086,23 @@ def _evaluate_dual_policy(
     return decisions[0]
 
 
+def _invalid_hook_payload_result(harness: str, detail: str) -> dict[str, Any]:
+    """Build a structured fail-closed DENY for a malformed or unrecognized hook envelope."""
+    reason = (
+        "Dmint DENY [DMT_HOOK_PAYLOAD_INVALID]: malformed or unrecognized hook payload "
+        f"({detail}). The tool call is blocked."
+    )
+    return _build_hook_result(
+        harness=harness,
+        decision=Decision.DENY,
+        code="DMT_HOOK_PAYLOAD_INVALID",
+        tool="unknown",
+        action="unknown",
+        resource=None,
+        reason=reason,
+    )
+
+
 def evaluate_hook_request(
     payload: Mapping[str, Any],
     *,
@@ -860,7 +1121,12 @@ def evaluate_hook_request(
 
     _t0 = _time.perf_counter()
     norm_harness = normalize_harness_name(harness)
-    raw_native_tool, unpacked_args, detected_ws = _unpack_harness_envelope(payload)
+    try:
+        if not isinstance(payload, Mapping):
+            raise TypeError("hook payload must be a JSON object")
+        raw_native_tool, unpacked_args, detected_ws = _unpack_harness_envelope(payload)
+    except (ValueError, KeyError, TypeError) as exc:
+        return _invalid_hook_payload_result(norm_harness, str(exc) or type(exc).__name__)
     inferred_ws: Path | None = None
     if workspace_dir is None and detected_ws is None and db_path is not None:
         db_p = Path(db_path).resolve()
@@ -878,11 +1144,16 @@ def evaluate_hook_request(
             p_path = harness_p
 
     policy = Policy.from_file(p_path)
-    tool, action, resource, arguments = normalize_harness_payload(
-        payload,
-        policy=policy,
-        workspace_dir=base,
-    )
+    try:
+        tool, action, resource, arguments = normalize_harness_payload(
+            payload,
+            policy=policy,
+            workspace_dir=base,
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        return _invalid_hook_payload_result(norm_harness, str(exc) or type(exc).__name__)
+    if not isinstance(tool, str) or not tool.strip() or not isinstance(action, str) or not action.strip():
+        return _invalid_hook_payload_result(norm_harness, "envelope did not resolve to a tool and action")
 
     # Multi-resource / batch & compound shell command inspection (prevents smuggling a denied file/command)
     candidate_resources: list[str | NoResource] = [resource]
@@ -906,6 +1177,76 @@ def evaluate_hook_request(
             candidate_resources = list(all_paths)
 
     effective_agent = agent_id or str(payload.get("agent_id") or f"{norm_harness}-agent").strip()
+    hook_event_name = str(payload.get("hook_event_name") or payload.get("agent_action_name") or "PreToolUse")
+
+    eff_mode = (mode or os.environ.get("DMINT_MODE") or "enforce").strip().lower()
+    if eff_mode not in ("enforce", "shadow"):
+        eff_mode = "enforce"
+    if eff_mode == "shadow":
+        print("[DMINT SHADOW MODE - NOT BLOCKING]", file=sys.stderr)
+
+    def _finish_hook(
+        *,
+        final_dec: Decision,
+        final_code: str,
+        final_reason: str,
+        final_apr_id: str | None = None,
+        final_consumed: bool = False,
+        shadow_blocked: bool = False,
+        orig_dec: Decision | None = None,
+    ) -> dict[str, Any]:
+        from dmint.core.audit import AuditLogger
+
+        lat_ms = (_time.perf_counter() - _t0) * 1000.0
+        target_audit = Path(audit_log_path).resolve() if audit_log_path else (base / ".dmint" / "audit.jsonl")
+        try:
+            alog = AuditLogger(log_path=target_audit, min_level=log_level)
+            logged_dec = "CONSUMED" if final_consumed else (orig_dec.value if orig_dec is not None else final_dec.value)
+            alog.log_event(
+                decision=logged_dec,
+                tool=tool,
+                action=action,
+                resource=resource if isinstance(resource, str) else None,
+                code=final_code,
+                harness=norm_harness,
+                agent_id=effective_agent,
+                mode=eff_mode,
+                shadow_would_block=shadow_blocked,
+                approval_id=final_apr_id,
+                latency_ms=lat_ms,
+                arguments=arguments,
+                details={"native_tool": raw_native_tool, "policy_file": str(p_path.name)},
+            )
+        except Exception:
+            pass
+        return _build_hook_result(
+            harness=norm_harness,
+            decision=final_dec,
+            code=final_code,
+            tool=tool,
+            action=action,
+            resource=resource if isinstance(resource, str) else None,
+            reason=final_reason,
+            approval_id=final_apr_id,
+            consumed_approval=final_consumed,
+            hook_event_name=hook_event_name,
+            mode=eff_mode,
+            shadow_would_block=shadow_blocked,
+        )
+
+    # H-01: a path-bearing filesystem call whose arguments yielded no path must never
+    # be evaluated as "*" (which a wildcard ALLOW rule would match). Fail closed before
+    # policy evaluation so an unrecognized argument key cannot bypass the policy.
+    if tool == "filesystem" and action in _FAIL_CLOSED_FS_ACTIONS and resource is NO_RESOURCE:
+        return _finish_hook(
+            final_dec=Decision.DENY,
+            final_code="DMT_ARG_EXTRACTION_EMPTY",
+            final_reason=(
+                f"Dmint DENY [DMT_ARG_EXTRACTION_EMPTY]: {tool}.{action} request has no extractable "
+                "path argument, so it cannot match a wildcard policy rule. Declare custom path "
+                "parameter names with DMINT_HOOK_PATH_KEYS if this harness uses non-standard keys."
+            ),
+        )
 
     chosen_req: ToolRequest | None = None
     decision = Decision.ALLOW
@@ -976,60 +1317,6 @@ def evaluate_hook_request(
         resource = req.resource
     res_display = resource if isinstance(resource, str) else "(none)"
     capability_id = f"{tool}.{action}"
-    hook_event_name = str(payload.get("hook_event_name") or payload.get("agent_action_name") or "PreToolUse")
-
-    eff_mode = (mode or os.environ.get("DMINT_MODE") or "enforce").strip().lower()
-    if eff_mode not in ("enforce", "shadow"):
-        eff_mode = "enforce"
-
-    def _finish_hook(
-        *,
-        final_dec: Decision,
-        final_code: str,
-        final_reason: str,
-        final_apr_id: str | None = None,
-        final_consumed: bool = False,
-        shadow_blocked: bool = False,
-        orig_dec: Decision | None = None,
-    ) -> dict[str, Any]:
-        from dmint.core.audit import AuditLogger
-
-        lat_ms = (_time.perf_counter() - _t0) * 1000.0
-        target_audit = Path(audit_log_path).resolve() if audit_log_path else (base / ".dmint" / "audit.jsonl")
-        try:
-            alog = AuditLogger(log_path=target_audit, min_level=log_level)
-            logged_dec = "CONSUMED" if final_consumed else (orig_dec.value if orig_dec is not None else final_dec.value)
-            alog.log_event(
-                decision=logged_dec,
-                tool=tool,
-                action=action,
-                resource=resource if isinstance(resource, str) else None,
-                code=final_code,
-                harness=norm_harness,
-                agent_id=effective_agent,
-                mode=eff_mode,
-                shadow_would_block=shadow_blocked,
-                approval_id=final_apr_id,
-                latency_ms=lat_ms,
-                arguments=arguments,
-                details={"native_tool": raw_native_tool, "policy_file": str(p_path.name)},
-            )
-        except Exception:
-            pass
-        return _build_hook_result(
-            harness=norm_harness,
-            decision=final_dec,
-            code=final_code,
-            tool=tool,
-            action=action,
-            resource=resource if isinstance(resource, str) else None,
-            reason=final_reason,
-            approval_id=final_apr_id,
-            consumed_approval=final_consumed,
-            hook_event_name=hook_event_name,
-            mode=eff_mode,
-            shadow_would_block=shadow_blocked,
-        )
 
     if decision is Decision.ALLOW:
         reason = f"Dmint ALLOW: {capability_id} on '{res_display}'"
@@ -1370,7 +1657,9 @@ def install_harness_hooks(
     explicit_custom_policy = policy_path is not None and Path(policy_path).resolve() != default_policy_file
 
     installed: dict[str, Path] = {}
+    written_files: dict[str, list[dict[str, str]]] = {}
     for norm in norm_harnesses:
+        files_written: list[dict[str, str]] = []
         if per_harness_policy and not explicit_custom_policy and norm in HARNESS_TEMPLATES:
             harness_policy_file = ensure_harness_policy_file(
                 base,
@@ -1410,7 +1699,12 @@ def install_harness_hooks(
                 }
             )
             hooks_section["PreToolUse"] = pre_tool_list
-            settings_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            _write_hook_config(
+                settings_file,
+                json.dumps(existing, indent=2) + "\n",
+                marker=_HOOK_COMMAND_MARKER,
+                files_written=files_written,
+            )
             installed["claude-code"] = settings_file
 
         elif norm == "codex":
@@ -1447,15 +1741,19 @@ def install_harness_hooks(
                     },
                 },
             }
-            hooks_file.write_text(json.dumps(hooks_payload, indent=2) + "\n", encoding="utf-8")
-            sh_file.write_text(
-                f"#!/usr/bin/env sh\n# Dmint Pre-Execution Hook for OpenAI Codex CLI\nexec {hook_cmd}\n",
-                encoding="utf-8",
+            _write_hook_config(
+                hooks_file,
+                json.dumps(hooks_payload, indent=2) + "\n",
+                marker=_HOOK_COMMAND_MARKER,
+                files_written=files_written,
             )
-            try:
-                sh_file.chmod(sh_file.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-            except OSError:
-                pass
+            _write_hook_config(
+                sh_file,
+                f"#!/usr/bin/env sh\n# Dmint Pre-Execution Hook for OpenAI Codex CLI\nexec {hook_cmd}\n",
+                marker=_HOOK_COMMAND_MARKER,
+                files_written=files_written,
+                executable=True,
+            )
             installed["codex"] = hooks_file
 
         elif norm == "opencode":
@@ -1518,8 +1816,13 @@ export default DmintGuardPlugin;
 """
             plural_file = plugins_plural_dir / "dmint-guard.ts"
             singular_file = plugin_singular_dir / "dmint-guard.ts"
-            plural_file.write_text(plugin_code, encoding="utf-8")
-            singular_file.write_text(plugin_code, encoding="utf-8")
+            for plugin_file in (plural_file, singular_file):
+                _write_hook_config(
+                    plugin_file,
+                    plugin_code,
+                    marker="spawnSync(",
+                    files_written=files_written,
+                )
             installed["opencode"] = plural_file
 
         elif norm == "cursor":
@@ -1563,7 +1866,12 @@ export default DmintGuardPlugin;
                     ],
                 },
             }
-            cursor_file.write_text(json.dumps(cursor_payload, indent=2) + "\n", encoding="utf-8")
+            _write_hook_config(
+                cursor_file,
+                json.dumps(cursor_payload, indent=2) + "\n",
+                marker=_HOOK_COMMAND_MARKER,
+                files_written=files_written,
+            )
             installed["cursor"] = cursor_file
 
         elif norm == "windsurf":
@@ -1585,7 +1893,12 @@ export default DmintGuardPlugin;
                     "pre_mcp_tool_use": [dict(ws_entry)],
                 }
             }
-            ws_file.write_text(json.dumps(ws_payload, indent=2) + "\n", encoding="utf-8")
+            _write_hook_config(
+                ws_file,
+                json.dumps(ws_payload, indent=2) + "\n",
+                marker=_HOOK_COMMAND_MARKER,
+                files_written=files_written,
+            )
             installed["windsurf"] = ws_file
 
         elif norm == "cline":
@@ -1607,11 +1920,13 @@ export default DmintGuardPlugin;
                 f"#!/usr/bin/env sh\n# Dmint PreToolUse Hook for Cline (VS Code Extension & CLI)\nexec {hook_cmd}\n"
             )
             for s_path in (ext_script, cli_script):
-                s_path.write_text(script_body, encoding="utf-8")
-                try:
-                    s_path.chmod(s_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-                except OSError:
-                    pass
+                _write_hook_config(
+                    s_path,
+                    script_body,
+                    marker=_HOOK_COMMAND_MARKER,
+                    files_written=files_written,
+                    executable=True,
+                )
 
             # 3. Also write .clinerules/hooks.json for Roo Code / declarative inspection
             cline_json_file = root_dir / ".clinerules" / "hooks.json"
@@ -1632,8 +1947,22 @@ export default DmintGuardPlugin;
                     ],
                 }
             }
-            cline_json_file.write_text(json.dumps(cline_payload, indent=2) + "\n", encoding="utf-8")
+            _write_hook_config(
+                cline_json_file,
+                json.dumps(cline_payload, indent=2) + "\n",
+                marker=_HOOK_COMMAND_MARKER,
+                files_written=files_written,
+            )
             installed["cline"] = ext_script
+
+        if files_written:
+            written_files[norm] = files_written
+
+    if written_files:
+        manifest = _load_hooks_manifest(base)
+        for harness_name, entries in written_files.items():
+            manifest["harnesses"][harness_name] = {"files": entries}
+        _save_hooks_manifest(base, manifest)
 
     return installed
 
@@ -1645,7 +1974,8 @@ def uninstall_harness_hooks(
     global_install: bool = False,
 ) -> list[str]:
     """Remove installed Dmint hook configurations for the specified harnesses."""
-    base = Path.home() if global_install else (workspace_dir or Path.cwd()).resolve()
+    manifest_dir = (workspace_dir or Path.cwd()).resolve()
+    base = Path.home() if global_install else manifest_dir
     targets = [normalize_harness_name(h) for h in harnesses] if harnesses else list(SUPPORTED_HARNESSES)
     removed: list[str] = []
 
@@ -1698,6 +2028,18 @@ def uninstall_harness_hooks(
                     fp.unlink(missing_ok=True)
                     if name not in removed:
                         removed.append(name)
+
+    manifest = _load_hooks_manifest(manifest_dir)
+    manifest_changed = False
+    for name in targets:
+        if name in manifest["harnesses"]:
+            del manifest["harnesses"][name]
+            manifest_changed = True
+    if manifest_changed:
+        if manifest["harnesses"]:
+            _save_hooks_manifest(manifest_dir, manifest)
+        else:
+            _hooks_manifest_path(manifest_dir).unlink(missing_ok=True)
     return removed
 
 
@@ -1888,6 +2230,7 @@ def main_hook(args: list[str] | None = None) -> int:
                 }
                 for h_name, active in st.items()
             },
+            "integrity": verify_hooks_manifest(ws_dir),
         }
         print(json.dumps(payload_out, indent=2))
         return 0
@@ -2334,12 +2677,16 @@ def main_doctor(args: list[str] | None = None) -> int:
         }
         all_ok = False
 
-    # 4. Harness Hooks status
+    # 4. Harness Hooks status & config integrity
     hook_st = get_harness_hook_status(ws_dir)
     checks["hooks"] = {
         "ok": any(hook_st.values()),
         "installed": hook_st,
     }
+    hook_integrity = verify_hooks_manifest(ws_dir)
+    checks["hook_integrity"] = hook_integrity
+    if not hook_integrity["ok"]:
+        all_ok = False
 
     # 5. Live 4-Vector Security Self-Test
     if checks["policy"].get("ok") and checks["keys"].get("ok"):

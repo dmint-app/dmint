@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.10] - 2026-12-01
+
+### Coding-Agent Hook Hardening & Config Integrity
+- **Fail-Closed Path Extraction (`H-01`)**:
+  - Path-bearing filesystem calls (`read_file`, `write_file`, `delete_file`, `create_directory`) now return `NO_RESOURCE` instead of `"*"` when no path argument can be extracted, and `evaluate_hook_request()` denies them with `DMT_ARG_EXTRACTION_EMPTY` before policy evaluation. An unrecognized argument key can no longer match a wildcard ALLOW rule. `DMINT_HOOK_PATH_KEYS` declares additional path parameter names.
+- **Malformed Envelope Denial (`H-02`, `T-03`)**:
+  - Unknown or garbage hook envelopes across all six harnesses now return a structured `DENY` with `DMT_HOOK_PAYLOAD_INVALID` instead of falling through to a generic failure.
+- **Hook Install Integrity (`H-03`, `K-01`)**:
+  - Installing hooks over a pre-existing harness config creates a `.bak` backup, and `.dmint/hooks_manifest.json` records the SHA-256 digest and enforcement marker of every installed hook file. `dmint hook status` reports and `dmint doctor` fails when a hook config is missing, overwritten, or stripped of its Dmint marker.
+- **Shadow Mode & Demo UX (`H-04`–`H-06`)**:
+  - Shadow mode prints `[DMINT SHADOW MODE - NOT BLOCKING]` to stderr, `learn_policy_from_audit_logs()` never promotes a `shadow_would_block` event into an ALLOW rule, and `dmint demo` accepts `--harness <name>` for every supported harness protocol.
+
 ## [2.0.9] - 2026-11-30
 
 ### MCP SSRF, Pinned TLS & Webhook Authenticity

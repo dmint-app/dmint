@@ -622,6 +622,10 @@ def learn_policy_from_audit_logs(
             _add_rule("deny", tool, action, res)
         elif any(tok in combined for tok in mutating_tokens):
             _add_rule("approval_required", tool, action, res)
+        elif e.get("shadow_would_block"):
+            # A shadow-mode event records what enforcement *would* have done; it is not
+            # evidence that the action is safe. Never promote one into a learned ALLOW rule.
+            continue
         else:
             _add_rule("allow", tool, action, res)
 

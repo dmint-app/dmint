@@ -75,8 +75,10 @@ dmint status [--dir .] [--json]
 Run a live 7-scenario red-team attack and cryptographic enforcement simulation (Safe Read, Compound Shell Smuggling, Symlink Escape, Multi-File Patch Smuggling, Ed25519 Single-Use Approval Lifecycle, Post-Approval RFC 8785 Parameter Tampering, and Replay + Rogue Key Forgery) against the real Dmint engine in an isolated workspace:
 
 ```bash
-dmint demo [--json] [--keep-dir ./demo_workspace]
+dmint demo [--harness claude-code|cursor|...] [--json] [--keep-dir ./demo_workspace]
 ```
+
+`--harness` selects the harness protocol used by the simulated hook calls (default: `claude-code`). The shared workspace policy and the Codex `apply_patch` scenario are provisioned automatically for every choice.
 
 ---
 
@@ -132,7 +134,7 @@ Install, inspect, execute, or uninstall runtime `PreToolUse` / pre-execution hoo
 # Install pre-tool hooks for one or all harnesses
 dmint hook install --harness all [--global] [--policy policy.json] [--db-path .dmint/approvals.sqlite3]
 
-# Check installed hook status in workspace
+# Check installed hook status and config integrity in workspace
 dmint hook status [--dir .]
 
 # Evaluate a hook payload (invoked automatically by the coding agent harness)
@@ -141,6 +143,10 @@ dmint hook run --harness claude-code --policy policy.json --db-path .dmint/appro
 # Remove installed Dmint hooks
 dmint hook uninstall --harness all
 ```
+
+Installing hooks over a pre-existing harness config creates a `<config>.bak` backup. `.dmint/hooks_manifest.json` records the SHA-256 digest and enforcement marker of every installed hook file; `dmint hook status` reports integrity violations and `dmint doctor` fails when a config is missing, overwritten, or stripped of `dmint hook run`.
+
+Path-bearing filesystem tools (`read_file`, `write_file`, `delete_file`, `create_directory`) fail closed with `DMT_ARG_EXTRACTION_EMPTY` when no path argument can be extracted, so an unrecognized key cannot match a wildcard `ALLOW` rule. Set `DMINT_HOOK_PATH_KEYS=target,absolute_path` to declare custom path parameter names. Unknown or malformed hook envelopes are denied with `DMT_HOOK_PAYLOAD_INVALID`.
 
 ---
 
