@@ -283,7 +283,9 @@ class SQLAlchemyApprovalStore(ApprovalStore):
         env_sidecar = os.environ.get("DMINT_RECOVERY_SIDECAR_PATH", "").strip() or None
         effective_sidecar = recovery_epoch_file or env_sidecar
         self._recovery_file: Path | None
-        if effective_sidecar is not None and (self._is_sqlite or recovery_epoch_file is not None or env_sidecar is not None):
+        if effective_sidecar is not None and (
+            self._is_sqlite or recovery_epoch_file is not None or env_sidecar is not None
+        ):
             self._recovery_file = Path(effective_sidecar)
             self._recovery_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         else:

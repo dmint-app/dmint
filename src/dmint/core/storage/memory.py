@@ -6,12 +6,13 @@ from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 import os
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..approvals import ApprovalRecord, ApprovalState, PolicyProvenance
-from ..authority import ApprovalAssertion, ApprovalVerifier, LocalApprovalAuthority
-from ..models import ToolRequest
-from ..policy import Policy
+if TYPE_CHECKING:
+    from ..approvals import ApprovalRecord, ApprovalState, PolicyProvenance
+    from ..authority import ApprovalAssertion, ApprovalVerifier, LocalApprovalAuthority
+    from ..models import ToolRequest
+    from ..policy import Policy
 from .base import ApprovalStore
 from .sqlite import SQLiteApprovalStore
 

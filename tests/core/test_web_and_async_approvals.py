@@ -184,8 +184,10 @@ def test_fastapi_handlers_and_authenticated_poll_route(tmp_path: Path) -> None:
     async def do_refund(request):
         order_id = request.path_params["order_id"]
         from starlette.responses import JSONResponse
+
         async with dmint_request_scope(engine, request, principal_resolver=_auth_principal):
             return JSONResponse({"result": refund(order_id)})
+
     app.add_route("/refund/{order_id}", do_refund, methods=["POST"])
 
     try:

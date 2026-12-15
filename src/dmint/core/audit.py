@@ -231,7 +231,11 @@ class AuditLogger:
             return None
         try:
             data = json.loads(self.head_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("last_seq"), int) and isinstance(data.get("head_hash"), str):
+            if (
+                isinstance(data, dict)
+                and isinstance(data.get("last_seq"), int)
+                and isinstance(data.get("head_hash"), str)
+            ):
                 return int(data["last_seq"]), str(data["head_hash"])
         except Exception:
             pass
@@ -258,10 +262,14 @@ class AuditLogger:
                     if size > 0:
                         read_len = min(size, 16384)
                         f.seek(size - read_len)
-                        lines = [ln.strip() for ln in f.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                        lines = [
+                            ln.strip() for ln in f.read().decode("utf-8", errors="replace").splitlines() if ln.strip()
+                        ]
                         if lines:
                             last_obj = json.loads(lines[-1])
-                            return int(last_obj.get("seq", len(lines))), str(last_obj.get("entry_hash", GENESIS_PREV_HASH))
+                            return int(last_obj.get("seq", len(lines))), str(
+                                last_obj.get("entry_hash", GENESIS_PREV_HASH)
+                            )
             except Exception:
                 pass
         anchor = self._read_head_anchor_locked()
@@ -403,7 +411,11 @@ def verify_audit_chain(log_path: str | Path | None = None) -> AuditVerificationR
     if head_path.exists():
         try:
             head_obj = json.loads(head_path.read_text(encoding="utf-8"))
-            if isinstance(head_obj, dict) and isinstance(head_obj.get("last_seq"), int) and isinstance(head_obj.get("head_hash"), str):
+            if (
+                isinstance(head_obj, dict)
+                and isinstance(head_obj.get("last_seq"), int)
+                and isinstance(head_obj.get("head_hash"), str)
+            ):
                 anchor = (int(head_obj["last_seq"]), str(head_obj["head_hash"]))
             else:
                 return AuditVerificationResult(

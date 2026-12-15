@@ -9,7 +9,16 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import pytest
 
-from dmint import ApprovalRequiredError, AuthorizationError, BoundDmintView, Condition, Dmint, Policy, Rule, TrustedContext
+from dmint import (
+    ApprovalRequiredError,
+    AuthorizationError,
+    BoundDmintView,
+    Condition,
+    Dmint,
+    Policy,
+    Rule,
+    TrustedContext,
+)
 from dmint import ApprovalCredentialInvalidError, LocalApprovalAuthority, PolicyProvenance, policy_digest
 from dmint.core.storage.sqlite import SQLiteApprovalStore
 from dmint.core.verification import ApprovalVerifier, DEFAULT_APPROVAL_AUDIENCE
@@ -22,8 +31,12 @@ def _make_engine(tmp_path: Path, policy: Policy, *, base_context: dict[str, str]
     store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3", deployment_epoch="test-epoch", clock=lambda: now)
     prov = PolicyProvenance("v1", policy_digest(policy), now)
     store.set_authoritative_policy(policy, prov)
-    authority = LocalApprovalAuthority(issuer_id="test-issuer", audience=DEFAULT_APPROVAL_AUDIENCE, private_key=priv, clock=lambda: now)
-    verifier = ApprovalVerifier(trusted_issuers={"test-issuer": pub}, audience=DEFAULT_APPROVAL_AUDIENCE, clock=lambda: now)
+    authority = LocalApprovalAuthority(
+        issuer_id="test-issuer", audience=DEFAULT_APPROVAL_AUDIENCE, private_key=priv, clock=lambda: now
+    )
+    verifier = ApprovalVerifier(
+        trusted_issuers={"test-issuer": pub}, audience=DEFAULT_APPROVAL_AUDIENCE, clock=lambda: now
+    )
     engine = Dmint(
         policy=policy,
         agent_id="system-default",

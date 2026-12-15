@@ -461,7 +461,7 @@ class Policy:
                 "conditions",
                 "constraints",
                 "schema_hash",
-        "expires_at",
+                "expires_at",
             },
             "rule",
         )
@@ -1038,13 +1038,10 @@ def lint_policy(policy: Policy, *, now: datetime | None = None) -> list[dict[str
                 }
             )
 
-        if (
-            rule.effect is Decision.ALLOW
-            and (
-                rule.tool == "*"
-                or rule.action == "*"
-                or (type(rule.resource) is AnyResource and not rule.conditions and rule.constraints is None)
-            )
+        if rule.effect is Decision.ALLOW and (
+            rule.tool == "*"
+            or rule.action == "*"
+            or (type(rule.resource) is AnyResource and not rule.conditions and rule.constraints is None)
         ):
             findings.append(
                 {

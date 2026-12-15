@@ -290,7 +290,7 @@ class PinnedAsyncNetworkBackend:
                 except ImportError:
                     import httpcore.backends.auto as _auto_backend
 
-                    self._base = _auto_backend.AutoBackend()
+                    self._base = _auto_backend.AutoBackend()  # type: ignore[assignment]
         else:
             self._base = base_backend
 

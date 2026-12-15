@@ -588,7 +588,9 @@ def main_create(args: list[str] | None = None) -> int:
         help="Auto-learn a verified least-privilege policy.json from an audit.jsonl file (offline, zero LLM required)",
     )
     parser.add_argument("--tools", help="Optional path to tool source file for static AST discovery")
-    parser.add_argument("--from-openapi", dest="from_openapi", help="Generate deterministic policy from an OpenAPI 3.x JSON file")
+    parser.add_argument(
+        "--from-openapi", dest="from_openapi", help="Generate deterministic policy from an OpenAPI 3.x JSON file"
+    )
     parser.add_argument("-provider", "--provider", help="LLM provider (e.g. openai, gemini, groq, openrouter, ollama)")
     parser.add_argument(
         "-base_url", "--base-url", help="OpenAI-compatible base URL (default: https://api.openai.com/v1)"

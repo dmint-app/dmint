@@ -180,7 +180,7 @@ dmint --version
 ```
 
 ```text
-dmint 2.0.5
+dmint 2.0.10
 ```
 
 ---
@@ -960,7 +960,7 @@ The `resource` selector is optional.
 
 A global deny or approval rule must use `"resource": "*"`. Writing `Rule.deny("database", "drop")` without a resource does **not** deny resource-bearing calls; it only matches no-resource calls.
 
-Supported `resource_kind` values are `exact`, `path`, `url`, `host`, and `identifier`. The default is derived from the resource value: no-resource for omitted, any for `"*"`, exact for a string. Set `case_sensitive` only where the chosen kind supports it.
+Supported `resource_kind` values are `exact`, `literal`, `glob`, `command`, `path`, `url`, `host`, and `identifier`. Use `literal` for strict equality where `*` is not a wildcard, `glob` for generic `*` matching without shell semantics, and `command` for shell commands whose `allow` rules retain the compound-operator guard. The default is derived from the resource value: no-resource for omitted, any for `"*"`, exact for a string. Set `case_sensitive` only where the chosen kind supports it.
 
 ### `agent_id`
 
@@ -1482,6 +1482,10 @@ Run `dmint init --harness all` (or `dmint hook install --harness <name>`) to con
 | **Windsurf Cascade** | `windsurf` | `.windsurf/hooks.json` | `.dmint/policies/windsurf.policy.json` | `pre_run_command`, `pre_read_code`, `pre_write_code`, `pre_mcp_tool_use` (`show_output: true`), blocking via exit code `2` |
 | **Cline / Roo Code** | `cline` | `.clinerules/hooks/PreToolUse`, `.cline/hooks/PreToolUse.sh`, `.clinerules/hooks.json` | `.dmint/policies/cline.policy.json` | Executable `PreToolUse` scripts returning `{"cancel": false}` on allow and `{"cancel": true, "errorMessage": "..."}` on block |
 
+### Hook Config Integrity
+
+Installing hooks over a pre-existing harness config preserves the original file as `<config>.bak`. Every installed hook file is recorded in `.dmint/hooks_manifest.json` with its SHA-256 digest and the Dmint enforcement marker. `dmint hook status` reports an `integrity` block, and `dmint doctor` fails when a recorded config is missing, overwritten, or stripped of its `dmint hook run` marker — re-run `dmint hook install` to repair it.
+
 ---
 
 ## 2. Per-Harness Built-In Tool Inventory
@@ -1509,6 +1513,14 @@ Several harnesses allow an agent to batch multiple file edits or shell commands 
 - **Batch Commands (`run_commands`)**: Cline accepts `{"commands": ["git status", "rm -rf /"]}`.
 
 `dmint hook run` extracts **every** target file path or command in the batch, evaluates each against the harness's dedicated policy (checking both the native tool name and the normalized capability), and enforces the strictest decision (**`DENY` > `APPROVAL_REQUIRED` > `ALLOW`**). A denied file or command cannot be smuggled inside an otherwise benign batch call.
+
+Extraction is fail-closed. For path-bearing filesystem tools (`read_file`, `write_file`, `delete_file`, `create_directory`), a payload with no recognizable path argument is denied with `DMT_ARG_EXTRACTION_EMPTY` instead of being evaluated as the synthetic `"*"` resource, so an unrecognized key can never match a wildcard `ALLOW` rule. Declare non-standard parameter names with `DMINT_HOOK_PATH_KEYS` (comma-separated):
+
+```bash
+export DMINT_HOOK_PATH_KEYS=target,absolute_path
+```
+
+Malformed or unknown hook envelopes are denied with `DMT_HOOK_PAYLOAD_INVALID` across all harnesses rather than falling through to a permissive default.
 
 ---
 
@@ -1554,7 +1566,7 @@ For a manual invocation:
 dmint hook run --harness claude-code --mode shadow < payload.json
 ```
 
-`dmint hook run` still resolves symlinks, expands batch patches and commands, and evaluates the dedicated harness policy. The difference is that would-be `DENY` and `APPROVAL_REQUIRED` outcomes are recorded with `shadow_would_block: true` and the hook allows the call to proceed.
+`dmint hook run` still resolves symlinks, expands batch patches and commands, and evaluates the dedicated harness policy. The difference is that would-be `DENY` and `APPROVAL_REQUIRED` outcomes are recorded with `shadow_would_block: true` and the hook allows the call to proceed. Every shadow-mode evaluation prints `[DMINT SHADOW MODE - NOT BLOCKING]` to stderr so it is unmistakable that enforcement is off.
 
 ### Phase 2: Review what would have been blocked
 
@@ -1574,7 +1586,7 @@ dmint logs --verify
 
 ### Phase 3: Learn and verify a least-privilege policy
 
-`dmint learn-policy` reads the observed audit events and emits a starter policy. Safe read-only operations become scoped `ALLOW` rules, mutating operations become `APPROVAL_REQUIRED`, and destructive commands or secret paths are never learned as `ALLOW` (they are emitted as explicit `DENY` rules).
+`dmint learn-policy` reads the observed audit events and emits a starter policy. Safe read-only operations become scoped `ALLOW` rules, mutating operations become `APPROVAL_REQUIRED`, and destructive commands or secret paths are never learned as `ALLOW` (they are emitted as explicit `DENY` rules). Events recorded with `shadow_would_block: true` are never promoted to `ALLOW` rules: they describe what enforcement *would* have done, not evidence that the action is safe.
 
 ```bash
 # Synthesize a candidate policy without touching the active policy.json:
@@ -3887,8 +3899,10 @@ dmint status [--dir .] [--json]
 Run a live 7-scenario red-team attack and cryptographic enforcement simulation (Safe Read, Compound Shell Smuggling, Symlink Escape, Multi-File Patch Smuggling, Ed25519 Single-Use Approval Lifecycle, Post-Approval RFC 8785 Parameter Tampering, and Replay + Rogue Key Forgery) against the real Dmint engine in an isolated workspace:
 
 ```bash
-dmint demo [--json] [--keep-dir ./demo_workspace]
+dmint demo [--harness claude-code|cursor|...] [--json] [--keep-dir ./demo_workspace]
 ```
+
+`--harness` selects the harness protocol used by the simulated hook calls (default: `claude-code`). The shared workspace policy and the Codex `apply_patch` scenario are provisioned automatically for every choice.
 
 ---
 
@@ -3944,7 +3958,7 @@ Install, inspect, execute, or uninstall runtime `PreToolUse` / pre-execution hoo
 # Install pre-tool hooks for one or all harnesses
 dmint hook install --harness all [--global] [--policy policy.json] [--db-path .dmint/approvals.sqlite3]
 
-# Check installed hook status in workspace
+# Check installed hook status and config integrity in workspace
 dmint hook status [--dir .]
 
 # Evaluate a hook payload (invoked automatically by the coding agent harness)
@@ -3953,6 +3967,10 @@ dmint hook run --harness claude-code --policy policy.json --db-path .dmint/appro
 # Remove installed Dmint hooks
 dmint hook uninstall --harness all
 ```
+
+Installing hooks over a pre-existing harness config creates a `<config>.bak` backup. `.dmint/hooks_manifest.json` records the SHA-256 digest and enforcement marker of every installed hook file; `dmint hook status` reports integrity violations and `dmint doctor` fails when a config is missing, overwritten, or stripped of `dmint hook run`.
+
+Path-bearing filesystem tools (`read_file`, `write_file`, `delete_file`, `create_directory`) fail closed with `DMT_ARG_EXTRACTION_EMPTY` when no path argument can be extracted, so an unrecognized key cannot match a wildcard `ALLOW` rule. Set `DMINT_HOOK_PATH_KEYS=target,absolute_path` to declare custom path parameter names. Unknown or malformed hook envelopes are denied with `DMT_HOOK_PAYLOAD_INVALID`.
 
 ---
 
@@ -4340,7 +4358,7 @@ dmint-mcp [action] [options]
 DOCUMENT: Python Core API Reference
 URL: https://docs.dmint.app/reference/core-api
 SECTION: Reference
-SUMMARY: Public classes, signatures, methods, and parameters in the dmint 2.0.5 package.
+SUMMARY: Public classes, signatures, methods, and parameters in the dmint 2.0.10 package.
 ================================================================================
 
 # Python Core API Reference (`dmint`)
@@ -4906,8 +4924,8 @@ Each element in the `rules` array defines an authorization rule for an agent act
 | `tool` | string | **Yes** | Tool identifier or namespace (e.g. `"postgres"`, `"filesystem"`, `"ledger"`). |
 | `action` | string | **Yes** | Specific action or method name (e.g. `"query"`, `"transfer"`, `"read"`). |
 | `resource` | string | No | Targeted resource string or wildcard (`"*"`). Defaults to matching requests with no resource concept if omitted. |
-| `resource_kind` | string | No | Deterministic matching engine kind: `"exact"`, `"path"`, `"url"`, `"host"`, or `"identifier"`. Defaults to `"exact"` if omitted. Unknown values are rejected with `PolicyError`. |
-| `case_sensitive` | boolean | No | Case sensitivity for resource matching (defaults to `true`). Only supported for `"path"` and `"exact"` kinds; rejected on `"host"`, `"url"`, and `"identifier"`. Set to `false` on case-insensitive filesystems (macOS, Windows). |
+| `resource_kind` | string | No | Deterministic matching engine kind: `"exact"`, `"literal"`, `"glob"`, `"command"`, `"path"`, `"url"`, `"host"`, or `"identifier"`. Defaults to `"exact"` if omitted. Unknown values are rejected with `PolicyError`. |
+| `case_sensitive` | boolean | No | Case sensitivity for resource matching (defaults to `true`). Supported for `"path"`, `"exact"`, `"literal"`, `"glob"`, and `"command"` kinds; rejected on `"host"`, `"url"`, and `"identifier"`. Set to `false` on case-insensitive filesystems (macOS, Windows). |
 | `agent_id` | string | No | Optional agent identifier to restrict this rule to a specific agent identity. |
 | `conditions` | array | No | Optional trusted context conditions evaluated against environmental attributes. |
 | `constraints` | object | No | Optional JSON-Schema-like argument constraints for `allow` and `approval_required` rules. Constraints are rejected on `deny` rules. |
@@ -4918,14 +4936,17 @@ Each element in the `rules` array defines an authorization rule for an agent act
 ## Resource Matching & Kind Semantics
 
 - **Any Resource (`"resource": "*"`)**: Matches any resource specified in the tool request.
-- **Exact & Command Prefix/Suffix Matching (`resource_kind: "exact"` or omitted)**: Matches the exact string (`rule == request.resource`), and also supports bounded command prefix/suffix wildcards (`"docker *"`, `"rm -rf /*"`, `"* | sh"`) for shell rules.
+- **Exact Prefix/Suffix Matching (`resource_kind: "exact"` or omitted)**: Matches the exact string (`rule == request.resource`), and also supports bounded command prefix/suffix wildcards (`"docker *"`, `"rm -rf /*"`, `"* | sh"`) for shell rules. Wildcard `allow` rules reject requests carrying shell compound operators the rule does not itself contain; restrictive `deny` and `approval_required` rules keep matching them.
+- **Literal Matching (`resource_kind: "literal"`)**: Strict string equality; `*` is never a wildcard.
+- **Generic Glob (`resource_kind: "glob"`)**: Expands `*` anywhere without shell semantics or compound-operator checks.
+- **Command Matching (`resource_kind: "command"`)**: Expands `*` anywhere for shell commands while retaining the compound-operator guard on `allow` rules.
 - **Path Globs (`resource_kind: "path"`)**:
   - `*` matches characters within a single path segment (does not cross `/`).
   - `**` matches zero or more complete path segments across slashes (e.g. `/workspace/**/*.py`).
   - Single-character `?` is not supported.
   - Path matching is case-sensitive by default. On case-insensitive filesystems (macOS, Windows), configure `case_sensitive=False`.
 - **Identifier Globs (`resource_kind: "identifier"`)**:
-  - `*` matches alphanumeric and delimiter characters `[A-Za-z0-9_.-]*`.
+  - `*` matches one or more alphanumeric and delimiter characters `[A-Za-z0-9_.:-]+`, so an empty identifier never satisfies a wildcard.
   - Leading and trailing whitespace is rejected.
 - **Fail-Closed Pre-Check**: If an incoming request's resource cannot be legally normalized for any applicable rule kind in the policy (e.g., path root escape `/../`, NUL byte `\x00`, backslash `\`, encoded traversal `%2f`/`%2e%2e`, userinfo in URLs), policy evaluation immediately returns `DENY` with code `DMT_RESOURCE_INVALID` before any rule matching.
 - **Omission**: Omitting `"resource"` means the rule *only* matches requests that have no resource concept at all. It does **not** mean "any resource".

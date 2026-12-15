@@ -619,7 +619,9 @@ class Dmint:
             clock=now_fn,
         )
         store = InMemoryApprovalStore(deployment_epoch=deployment_epoch, clock=now_fn)
-        prov = PolicyProvenance(f"{deployment_epoch}-{policy_digest(resolved_policy)[:8]}", policy_digest(resolved_policy), now_fn())
+        prov = PolicyProvenance(
+            f"{deployment_epoch}-{policy_digest(resolved_policy)[:8]}", policy_digest(resolved_policy), now_fn()
+        )
         store.set_authoritative_policy(resolved_policy, prov)
 
         engine = cls(
@@ -733,8 +735,7 @@ class Dmint:
             raise AuthorizationError("invalid authorization request", code="DMT_INVALID_REQUEST")
         active_agent_id, active_context = self._active_identity()
         base_mismatch = any(
-            k not in request.context.values or request.context.values[k] != v
-            for k, v in self._context.values.items()
+            k not in request.context.values or request.context.values[k] != v for k, v in self._context.values.items()
         )
         if request.agent_id != active_agent_id or base_mismatch or request.context.values != active_context.values:
             raise AuthorizationError(
@@ -763,8 +764,7 @@ class Dmint:
             raise AuthorizationError("invalid authorization request", code="DMT_INVALID_REQUEST")
         active_agent_id, active_context = self._active_identity()
         base_mismatch = any(
-            k not in request.context.values or request.context.values[k] != v
-            for k, v in self._context.values.items()
+            k not in request.context.values or request.context.values[k] != v for k, v in self._context.values.items()
         )
         if request.agent_id != active_agent_id or base_mismatch or request.context.values != active_context.values:
             raise AuthorizationError(
@@ -1256,7 +1256,12 @@ class Dmint:
                         code="DMT_APPROVAL_INVALID",
                     )
                 return record, assertion
-            if record.state in (ApprovalState.REJECTED, ApprovalState.POLICY_INVALIDATED, ApprovalState.CANCELLED, ApprovalState.CONSUMED):
+            if record.state in (
+                ApprovalState.REJECTED,
+                ApprovalState.POLICY_INVALIDATED,
+                ApprovalState.CANCELLED,
+                ApprovalState.CONSUMED,
+            ):
                 raise AuthorizationError(
                     f"approval {approval_id} entered terminal state {record.state.value}",
                     code="DMT_APPROVAL_REJECTED",

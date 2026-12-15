@@ -176,8 +176,6 @@ def main_lint(args: list[str] | None = None) -> int:
     return 0
 
 
-
-
 def replay_audit_log(audit_path: str | Path, candidate_policy: Policy) -> dict[str, Any]:
     """Re-evaluate recorded audit.jsonl tool calls against a candidate policy."""
     path = Path(audit_path)
@@ -272,5 +270,6 @@ def main_replay(args: list[str] | None = None) -> int:
             f"{len(report['newly_approval_required'])} newly approval-required."
         )
     return 0
+
 
 __all__ = ["main_explain", "main_lint", "main_replay", "replay_audit_log", "scaffold_policy_from_openapi"]
