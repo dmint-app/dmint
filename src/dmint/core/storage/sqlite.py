@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping
 from datetime import datetime, timezone
@@ -364,6 +365,7 @@ class SQLiteApprovalStore(ApprovalStore):
         self._max_pending_per_principal = max_pending_per_principal
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._redact_keys = redact_keys
+        self._recovery_lock_timeout: float = 5.0
         self._recovery_file: Path | None
         if db_str != ":memory:" and not db_str.startswith("file:"):
             db_path = Path(db_str)
@@ -376,7 +378,9 @@ class SQLiteApprovalStore(ApprovalStore):
                     os.chmod(str(db_path), 0o600)
                 except OSError:
                     pass
-            self._recovery_file = Path(recovery_epoch_file or f"{db_str}.epoch")
+            env_sidecar = os.environ.get("DMINT_RECOVERY_SIDECAR_PATH", "").strip() or None
+            self._recovery_file = Path(recovery_epoch_file or env_sidecar or f"{db_str}.epoch")
+            self._recovery_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if not self._recovery_file.exists():
                 fd = os.open(str(self._recovery_file), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
                 os.close(fd)
@@ -429,7 +433,17 @@ class SQLiteApprovalStore(ApprovalStore):
         try:
             try:
                 if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    deadline = time.monotonic() + self._recovery_lock_timeout
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                raise ApprovalStoreError(
+                                    f"timed out after {self._recovery_lock_timeout:.1f}s acquiring recovery counter lock"
+                                ) from None
+                            time.sleep(0.01)
                 elif msvcrt is not None:  # pragma: no cover - Windows-only branch
                     if os.fstat(fd).st_size == 0:
                         os.write(fd, b"\0")

@@ -6,6 +6,7 @@ import contextlib
 import hmac
 import logging
 import os
+import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -277,10 +278,14 @@ class SQLAlchemyApprovalStore(ApprovalStore):
         self._is_postgres = self._engine.dialect.name == "postgresql"
         self._is_sqlite = self._engine.dialect.name == "sqlite"
 
-        # Setup sidecar file if SQLite local file path
+        # Setup sidecar file if explicitly configured or via DMINT_RECOVERY_SIDECAR_PATH
+        self._recovery_lock_timeout: float = 5.0
+        env_sidecar = os.environ.get("DMINT_RECOVERY_SIDECAR_PATH", "").strip() or None
+        effective_sidecar = recovery_epoch_file or env_sidecar
         self._recovery_file: Path | None
-        if self._is_sqlite and recovery_epoch_file is not None:
-            self._recovery_file = Path(recovery_epoch_file)
+        if effective_sidecar is not None and (self._is_sqlite or recovery_epoch_file is not None or env_sidecar is not None):
+            self._recovery_file = Path(effective_sidecar)
+            self._recovery_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         else:
             self._recovery_file = None
 
@@ -327,7 +332,17 @@ class SQLAlchemyApprovalStore(ApprovalStore):
         try:
             try:
                 if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    deadline = time.monotonic() + self._recovery_lock_timeout
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                raise ApprovalStoreError(
+                                    f"timed out after {self._recovery_lock_timeout:.1f}s acquiring recovery counter lock"
+                                ) from None
+                            time.sleep(0.01)
                 elif msvcrt is not None:  # pragma: no cover - Windows-only branch
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_LOCK, 1)

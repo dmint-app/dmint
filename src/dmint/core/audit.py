@@ -22,6 +22,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 from typing import Any
 
@@ -183,7 +184,19 @@ class AuditLogger:
         backup_count: int = DEFAULT_BACKUP_COUNT,
         enabled: bool | None = None,
     ) -> None:
-        self.log_path = Path(log_path).resolve() if log_path else resolve_default_audit_log_path()
+        raw_path = Path(log_path) if log_path else resolve_default_audit_log_path()
+        raw_str = str(raw_path).strip()
+        if raw_str.lower() in ("/dev/null", "nul", "nul:") or raw_path.name.upper() == "NUL":
+            raise ValueError(f"Audit log path cannot be a null device: {raw_path}")
+        resolved = raw_path.resolve()
+        if str(resolved).lower() == "/dev/null":
+            raise ValueError(f"Audit log path cannot be a null device: {resolved}")
+        if resolved.exists():
+            st = resolved.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Audit log path must be a regular file, not a special file or directory: {resolved}")
+        self.log_path = resolved
+        self.head_path = self.log_path.with_name(f"{self.log_path.stem}.head.json")
         self.min_level_name, self.min_level_num = parse_log_level(min_level)
         self.max_bytes = max_bytes
         self.backup_count = backup_count
@@ -212,25 +225,49 @@ class AuditLogger:
         except Exception:
             pass
 
-    def _read_last_entry_locked(self) -> tuple[int, str]:
-        """Return (last_seq, last_entry_hash) from the tail of the log file."""
-        if not self.log_path.exists():
-            return 0, GENESIS_PREV_HASH
+    def _read_head_anchor_locked(self) -> tuple[int, str] | None:
+        """Read (last_seq, head_hash) from audit.head.json if present and valid."""
+        if not self.head_path.exists():
+            return None
         try:
-            with self.log_path.open("rb") as f:
-                f.seek(0, os.SEEK_END)
-                size = f.tell()
-                if size == 0:
-                    return 0, GENESIS_PREV_HASH
-                read_len = min(size, 16384)
-                f.seek(size - read_len)
-                lines = [ln.strip() for ln in f.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
-                if not lines:
-                    return 0, GENESIS_PREV_HASH
-                last_obj = json.loads(lines[-1])
-                return int(last_obj.get("seq", len(lines))), str(last_obj.get("entry_hash", GENESIS_PREV_HASH))
+            data = json.loads(self.head_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("last_seq"), int) and isinstance(data.get("head_hash"), str):
+                return int(data["last_seq"]), str(data["head_hash"])
         except Exception:
-            return 0, GENESIS_PREV_HASH
+            pass
+        return None
+
+    def _write_head_anchor_locked(self, seq: int, head_hash: str) -> None:
+        """Atomically persist the chain head anchor to audit.head.json."""
+        payload = json.dumps({"last_seq": seq, "head_hash": head_hash}, separators=(",", ":"))
+        tmp_path = self.head_path.with_name(f"{self.head_path.name}.tmp")
+        tmp_path.write_text(payload, encoding="utf-8")
+        try:
+            os.chmod(str(tmp_path), 0o600)
+        except OSError:
+            pass
+        tmp_path.replace(self.head_path)
+
+    def _read_last_entry_locked(self) -> tuple[int, str]:
+        """Return (last_seq, last_entry_hash) from the tail of the log file or head anchor."""
+        if self.log_path.exists():
+            try:
+                with self.log_path.open("rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    size = f.tell()
+                    if size > 0:
+                        read_len = min(size, 16384)
+                        f.seek(size - read_len)
+                        lines = [ln.strip() for ln in f.read().decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                        if lines:
+                            last_obj = json.loads(lines[-1])
+                            return int(last_obj.get("seq", len(lines))), str(last_obj.get("entry_hash", GENESIS_PREV_HASH))
+            except Exception:
+                pass
+        anchor = self._read_head_anchor_locked()
+        if anchor is not None:
+            return anchor
+        return 0, GENESIS_PREV_HASH
 
     def log_event(
         self,
@@ -285,8 +322,9 @@ class AuditLogger:
             try:
                 if fcntl is not None:
                     fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
-                self._rotate_if_needed_locked()
+                # Read last_seq and prev_hash BEFORE rotation so rotated files preserve chain continuity.
                 last_seq, prev_hash = self._read_last_entry_locked()
+                self._rotate_if_needed_locked()
                 seq = last_seq + 1
 
                 entry_core: dict[str, Any] = {
@@ -315,6 +353,7 @@ class AuditLogger:
                 with self.log_path.open("a", encoding="utf-8") as f:
                     f.write(line)
                     f.flush()
+                self._write_head_anchor_locked(seq, entry_hash)
             finally:
                 if fcntl is not None:
                     try:
@@ -338,86 +377,155 @@ class AuditLogger:
         return full_entry
 
 
+def _collect_rotated_audit_files(path: Path) -> list[Path]:
+    """Return rotated backup files (oldest first) followed by the active log file."""
+    backups: list[tuple[int, Path]] = []
+    prefix = f"{path.name}."
+    if path.parent.exists():
+        for sibling in path.parent.iterdir():
+            if sibling.name.startswith(prefix):
+                suffix = sibling.name[len(prefix) :]
+                if suffix.isdigit():
+                    backups.append((int(suffix), sibling))
+    # Highest numeric suffix is oldest (e.g. .jsonl.2 -> .jsonl.1 -> .jsonl)
+    backups.sort(key=lambda pair: pair[0], reverse=True)
+    ordered = [p for _, p in backups]
+    if path.exists():
+        ordered.append(path)
+    return ordered
+
+
 def verify_audit_chain(log_path: str | Path | None = None) -> AuditVerificationResult:
-    """Verify the cryptographic SHA-256 hash chain and sequence integrity of an audit.jsonl file."""
+    """Verify the cryptographic SHA-256 hash chain, rotation continuity, and head anchor."""
     path = Path(log_path).resolve() if log_path else resolve_default_audit_log_path()
-    if not path.exists():
+    head_path = path.with_name(f"{path.stem}.head.json")
+    anchor: tuple[int, str] | None = None
+    if head_path.exists():
+        try:
+            head_obj = json.loads(head_path.read_text(encoding="utf-8"))
+            if isinstance(head_obj, dict) and isinstance(head_obj.get("last_seq"), int) and isinstance(head_obj.get("head_hash"), str):
+                anchor = (int(head_obj["last_seq"]), str(head_obj["head_hash"]))
+            else:
+                return AuditVerificationResult(
+                    valid=False,
+                    total_entries=0,
+                    head_hash=GENESIS_PREV_HASH,
+                    error="Malformed audit.head.json anchor",
+                )
+        except Exception as exc:
+            return AuditVerificationResult(
+                valid=False,
+                total_entries=0,
+                head_hash=GENESIS_PREV_HASH,
+                error=f"Could not read audit.head.json anchor: {exc}",
+            )
+
+    files = _collect_rotated_audit_files(path)
+    if not files:
+        if anchor is not None and anchor[0] > 0:
+            return AuditVerificationResult(
+                valid=False,
+                total_entries=0,
+                head_hash=GENESIS_PREV_HASH,
+                broken_at_seq=1,
+                error=f"Audit log missing/truncated: head anchor expects seq #{anchor[0]}",
+            )
         return AuditVerificationResult(valid=True, total_entries=0, head_hash=GENESIS_PREV_HASH)
 
     expected_prev = GENESIS_PREV_HASH
     expected_seq = 1
+    last_seen_seq = 0
     total = 0
+    global_line = 0
 
-    try:
-        raw_lines = path.read_text(encoding="utf-8").splitlines()
-    except Exception as exc:
-        return AuditVerificationResult(
-            valid=False,
-            total_entries=0,
-            head_hash=GENESIS_PREV_HASH,
-            broken_at_line=1,
-            error=f"Could not read audit log: {exc}",
-        )
-
-    for line_no, raw in enumerate(raw_lines, start=1):
-        stripped = raw.strip()
-        if not stripped:
-            continue
+    for fpath in files:
         try:
-            obj = json.loads(stripped)
+            raw_lines = fpath.read_text(encoding="utf-8").splitlines()
         except Exception as exc:
             return AuditVerificationResult(
                 valid=False,
                 total_entries=total,
                 head_hash=expected_prev,
-                broken_at_seq=expected_seq,
-                broken_at_line=line_no,
-                error=f"Malformed JSON at line {line_no}: {exc}",
+                broken_at_line=global_line + 1,
+                error=f"Could not read audit log {fpath.name}: {exc}",
             )
 
-        seq = obj.get("seq")
-        if seq != expected_seq:
+        for raw in raw_lines:
+            global_line += 1
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except Exception as exc:
+                return AuditVerificationResult(
+                    valid=False,
+                    total_entries=total,
+                    head_hash=expected_prev,
+                    broken_at_seq=expected_seq,
+                    broken_at_line=global_line,
+                    error=f"Malformed JSON at line {global_line}: {exc}",
+                )
+
+            seq = obj.get("seq")
+            if seq != expected_seq:
+                return AuditVerificationResult(
+                    valid=False,
+                    total_entries=total,
+                    head_hash=expected_prev,
+                    broken_at_seq=expected_seq,
+                    broken_at_line=global_line,
+                    error=f"Sequence gap or reordering at line {global_line}: expected seq={expected_seq}, found seq={seq}",
+                )
+
+            prev_hash = obj.get("prev_hash")
+            if prev_hash != expected_prev:
+                return AuditVerificationResult(
+                    valid=False,
+                    total_entries=total,
+                    head_hash=expected_prev,
+                    broken_at_seq=seq,
+                    broken_at_line=global_line,
+                    error=(
+                        f"Broken prev_hash link at seq #{seq} (line {global_line}): "
+                        f"expected {expected_prev[:12]}..., found {str(prev_hash)[:12]}..."
+                    ),
+                )
+
+            recorded_hash = obj.get("entry_hash")
+            computed_hash = compute_audit_entry_hash(obj)
+            if recorded_hash != computed_hash:
+                return AuditVerificationResult(
+                    valid=False,
+                    total_entries=total,
+                    head_hash=expected_prev,
+                    broken_at_seq=seq,
+                    broken_at_line=global_line,
+                    error=(
+                        f"Tampered entry payload at seq #{seq} (line {global_line}): "
+                        f"recorded hash {str(recorded_hash)[:12]}... != computed {computed_hash[:12]}..."
+                    ),
+                )
+
+            expected_prev = computed_hash
+            last_seen_seq = int(seq)
+            expected_seq += 1
+            total += 1
+
+    if anchor is not None:
+        anchor_seq, anchor_hash = anchor
+        if last_seen_seq != anchor_seq or expected_prev != anchor_hash:
             return AuditVerificationResult(
                 valid=False,
                 total_entries=total,
                 head_hash=expected_prev,
-                broken_at_seq=expected_seq,
-                broken_at_line=line_no,
-                error=f"Sequence gap or reordering at line {line_no}: expected seq={expected_seq}, found seq={seq}",
-            )
-
-        prev_hash = obj.get("prev_hash")
-        if prev_hash != expected_prev:
-            return AuditVerificationResult(
-                valid=False,
-                total_entries=total,
-                head_hash=expected_prev,
-                broken_at_seq=seq,
-                broken_at_line=line_no,
+                broken_at_seq=anchor_seq,
                 error=(
-                    f"Broken prev_hash link at seq #{seq} (line {line_no}): "
-                    f"expected {expected_prev[:12]}..., found {str(prev_hash)[:12]}..."
+                    f"Tail truncation or head-anchor mismatch: log ends at seq #{last_seen_seq} "
+                    f"({expected_prev[:12]}...), but audit.head.json expects seq #{anchor_seq} "
+                    f"({anchor_hash[:12]}...)"
                 ),
             )
-
-        recorded_hash = obj.get("entry_hash")
-        computed_hash = compute_audit_entry_hash(obj)
-        if recorded_hash != computed_hash:
-            return AuditVerificationResult(
-                valid=False,
-                total_entries=total,
-                head_hash=expected_prev,
-                broken_at_seq=seq,
-                broken_at_line=line_no,
-                error=(
-                    f"Tampered entry payload at seq #{seq} (line {line_no}): "
-                    f"recorded hash {str(recorded_hash)[:12]}... != computed {computed_hash[:12]}..."
-                ),
-            )
-
-        expected_prev = computed_hash
-        expected_seq += 1
-        total += 1
 
     return AuditVerificationResult(valid=True, total_entries=total, head_hash=expected_prev)
 
