@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import difflib
@@ -145,6 +147,7 @@ class Rule:
     conditions: tuple[Condition, ...] = ()
     constraints: Mapping[str, Any] | None = None
     schema_hash: str | None = None
+    expires_at: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.effect) is not Decision:
@@ -195,6 +198,23 @@ class Rule:
             validate_constraints_schema(self.constraints)
             object.__setattr__(self, "constraints", freeze_json(self.constraints, "rule.constraints"))
 
+        if self.expires_at is not None:
+            validate_text(self.expires_at, "rule expires_at")
+            try:
+                parsed_exp = datetime.fromisoformat(self.expires_at.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise PolicyError(f"invalid ISO-8601 expires_at timestamp: {self.expires_at!r}") from exc
+            if parsed_exp.tzinfo is None:
+                raise PolicyError("rule expires_at must include timezone offset or 'Z'")
+
+    def is_expired(self, now: datetime | None = None) -> bool:
+        """Return True if this rule has an expires_at timestamp in the past."""
+        if self.expires_at is None:
+            return False
+        ref = now or datetime.now(timezone.utc)
+        parsed = datetime.fromisoformat(self.expires_at.replace("Z", "+00:00"))
+        return parsed <= ref
+
     @classmethod
     def allow(
         cls,
@@ -208,6 +228,7 @@ class Rule:
         conditions: Sequence[Condition] = (),
         constraints: Mapping[str, Any] | None = None,
         schema_hash: str | None = None,
+        expires_at: str | None = None,
     ) -> "Rule":
         return cls(
             Decision.ALLOW,
@@ -220,6 +241,7 @@ class Rule:
             tuple(conditions),
             constraints,
             schema_hash,
+            expires_at,
         )
 
     @classmethod
@@ -235,6 +257,7 @@ class Rule:
         conditions: Sequence[Condition] = (),
         constraints: Mapping[str, Any] | None = None,
         schema_hash: str | None = None,
+        expires_at: str | None = None,
     ) -> "Rule":
         return cls(
             Decision.DENY,
@@ -247,6 +270,7 @@ class Rule:
             tuple(conditions),
             constraints,
             schema_hash,
+            expires_at,
         )
 
     @classmethod
@@ -262,6 +286,7 @@ class Rule:
         conditions: Sequence[Condition] = (),
         constraints: Mapping[str, Any] | None = None,
         schema_hash: str | None = None,
+        expires_at: str | None = None,
     ) -> "Rule":
         return cls(
             Decision.APPROVAL_REQUIRED,
@@ -274,6 +299,7 @@ class Rule:
             tuple(conditions),
             constraints,
             schema_hash,
+            expires_at,
         )
 
     approve = approval_required
@@ -290,29 +316,30 @@ class Rule:
         action_matches = self.action == "*" or self.action == request.action
         return tool_matches and action_matches
 
+    def _matches_resource(self, resource: str | NoResource) -> bool:
+        if type(self.resource) is AnyResource:
+            return True
+        if type(self.resource) is NoResource:
+            return resource is NO_RESOURCE
+        if type(self.resource) is str:
+            if resource is NO_RESOURCE or type(resource) is not str:
+                return False
+            return match_resource(
+                self.resource,
+                resource,
+                kind=self.resource_kind or "exact",
+                case_sensitive=self.case_sensitive,
+                enforce_meta_guard=self.effect is Decision.ALLOW,
+            )
+        return False
+
     def matches(self, request: ToolRequest) -> bool:
         if not self.matches_tool_action(request):
             return False
         if self.agent_id is not None and self.agent_id != request.agent_id:
             return False
-        if type(self.resource) is not AnyResource:
-            if type(self.resource) is NoResource:
-                if request.resource is not NO_RESOURCE:
-                    return False
-            elif type(self.resource) is str:
-                if request.resource is NO_RESOURCE or type(request.resource) is not str:
-                    return False
-                if not match_resource(
-                    self.resource,
-                    request.resource,
-                    kind=self.resource_kind or "exact",
-                    case_sensitive=self.case_sensitive,
-                    # Only access-granting wildcards need the compound-operator
-                    # guard; restrictive rules must keep matching malicious
-                    # compound commands so they can deny or escalate them.
-                    enforce_meta_guard=self.effect is Decision.ALLOW,
-                ):
-                    return False
+        if not self._matches_resource(request.resource):
+            return False
         return all(condition.matches(request) for condition in self.conditions)
 
 
@@ -434,6 +461,7 @@ class Policy:
                 "conditions",
                 "constraints",
                 "schema_hash",
+        "expires_at",
             },
             "rule",
         )
@@ -518,6 +546,7 @@ class Policy:
             conditions=tuple(conditions),
             constraints=constraints,
             schema_hash=schema_hash,
+            expires_at=value.get("expires_at"),
         )
 
     def to_dict(self, include_defaults: bool = False) -> dict[str, Any]:
@@ -560,6 +589,8 @@ class Policy:
                 rule_dict["constraints"] = thaw_json(r.constraints)
             if r.schema_hash is not None:
                 rule_dict["schema_hash"] = r.schema_hash
+            if r.expires_at is not None:
+                rule_dict["expires_at"] = r.expires_at
             rules_list.append(rule_dict)
         res: dict[str, Any] = {"rules": rules_list}
         if include_defaults:
@@ -816,8 +847,13 @@ class Policy:
         # 3. Evaluate argument constraints for candidate rules matching resource & conditions
         # Any constraint error => DENY DMT_CONSTRAINT_VIOLATION before matching effects
         matching_rules: list[Rule] = []
+        had_expired_allow = False
+        now_utc = datetime.now(timezone.utc)
         for rule in validated_rules:
             if not rule.matches(request):
+                continue
+            if rule.effect is Decision.ALLOW and rule.is_expired(now_utc):
+                had_expired_allow = True
                 continue
             if rule.constraints is not None:
                 passed, _ = evaluate_constraints(
@@ -836,7 +872,84 @@ class Policy:
             return Decision.APPROVAL_REQUIRED, "DMT_APPROVAL_REQUIRED"
         if any(rule.effect is Decision.ALLOW for rule in matching_rules):
             return Decision.ALLOW, None
+        if had_expired_allow:
+            return Decision.DENY, "DMT_RULE_EXPIRED"
         return Decision.DENY, "DMT_DEFAULT_DENIED"
+
+    def explain(self, request: ToolRequest, *, now: datetime | None = None) -> dict[str, Any]:
+        """Return a structured per-rule trace explaining why a request matched or failed."""
+        if type(request) is not ToolRequest:
+            raise PolicyError("expected a ToolRequest")
+        ref_now = now or datetime.now(timezone.utc)
+        rule_traces: list[dict[str, Any]] = []
+        matched_indices: list[int] = []
+
+        for idx, rule in enumerate(self.rules):
+            failing_clause: str | None = None
+            if rule.tool != "*" and rule.tool != request.tool:
+                failing_clause = "tool"
+            elif rule.action != "*" and rule.action != request.action:
+                failing_clause = "action"
+            elif rule.agent_id is not None and rule.agent_id != request.agent_id:
+                failing_clause = "agent_id"
+            elif rule.effect is Decision.ALLOW and rule.is_expired(ref_now):
+                failing_clause = "expired"
+            else:
+                kind = (rule.resource_kind or "exact").lower()
+                if kind not in ("any", "none"):
+                    if not isinstance(request.resource, str):
+                        failing_clause = "resource_syntax"
+                    else:
+                        try:
+                            validate_resource_syntax(request.resource, kind=kind)
+                        except ResourceMatchingError:
+                            failing_clause = "resource_syntax"
+                if failing_clause is None and not rule._matches_resource(request.resource):
+                    failing_clause = "resource_mismatch"
+                if failing_clause is None:
+                    for cond in rule.conditions:
+                        if not cond.matches(request):
+                            failing_clause = f"condition:{cond.field}"
+                            break
+                if failing_clause is None and rule.constraints is not None:
+                    passed, _ = evaluate_constraints(
+                        rule.constraints,
+                        request.arguments,
+                        default_additional_properties=not self.strict_arguments,
+                    )
+                    if not passed:
+                        failing_clause = "constraint"
+
+            matched = failing_clause is None
+            if matched:
+                matched_indices.append(idx)
+            res_repr = (
+                "*"
+                if type(rule.resource) is AnyResource
+                else (None if type(rule.resource) is NoResource else str(rule.resource))
+            )
+            rule_traces.append(
+                {
+                    "index": idx,
+                    "effect": rule.effect.value,
+                    "tool": rule.tool,
+                    "action": rule.action,
+                    "agent_id": rule.agent_id,
+                    "resource": res_repr,
+                    "resource_kind": rule.resource_kind,
+                    "expires_at": rule.expires_at,
+                    "matched": matched,
+                    "failing_clause": failing_clause,
+                }
+            )
+
+        decision, code = self.evaluate_detailed(request)
+        return {
+            "decision": decision.value,
+            "code": code or "DMT_ALLOWED",
+            "matched_rule_indices": matched_indices,
+            "rules": rule_traces,
+        }
 
 
 _POLICY_DIGEST_DOMAIN = b"dmint/policy-digest/v1\x00"
@@ -906,3 +1019,75 @@ def sync_authoritative_policy(store: Any, policy: "Policy", provenance: Any) -> 
     if same_version and stored_policy.to_dict() != policy.to_dict():
         store.set_authoritative_policy(policy, provenance)
         logging.getLogger(__name__).warning("repaired shared-store policy snapshot written by an older dmint")
+
+
+def lint_policy(policy: Policy, *, now: datetime | None = None) -> list[dict[str, Any]]:
+    """Run static security and hygiene lint checks on a Policy."""
+    ref_now = now or datetime.now(timezone.utc)
+    findings: list[dict[str, Any]] = []
+    deny_rules = [(i, r) for i, r in enumerate(policy.rules) if r.effect is Decision.DENY]
+
+    for idx, rule in enumerate(policy.rules):
+        if rule.is_expired(ref_now):
+            findings.append(
+                {
+                    "code": "DMT_LINT_EXPIRED_RULE",
+                    "severity": "warning",
+                    "rule_index": idx,
+                    "message": f"Rule #{idx} ({rule.effect.value} {rule.tool}.{rule.action}) expired at {rule.expires_at}",
+                }
+            )
+
+        if (
+            rule.effect is Decision.ALLOW
+            and (
+                rule.tool == "*"
+                or rule.action == "*"
+                or (type(rule.resource) is AnyResource and not rule.conditions and rule.constraints is None)
+            )
+        ):
+            findings.append(
+                {
+                    "code": "DMT_LINT_OVERBROAD_ALLOW",
+                    "severity": "warning",
+                    "rule_index": idx,
+                    "message": f"Rule #{idx} is an overbroad ALLOW ({rule.tool}.{rule.action}) with wildcard scope and no conditions/constraints",
+                }
+            )
+
+        if (
+            isinstance(rule.resource, str)
+            and (rule.resource.startswith("/") or rule.resource.startswith("./") or rule.resource.startswith("~/"))
+            and (rule.resource_kind or "exact") == "exact"
+        ):
+            findings.append(
+                {
+                    "code": "DMT_LINT_PATH_WITHOUT_KIND",
+                    "severity": "warning",
+                    "rule_index": idx,
+                    "message": f"Rule #{idx} uses filesystem path resource {rule.resource!r} without resource_kind='path'",
+                }
+            )
+
+        if rule.effect in (Decision.ALLOW, Decision.APPROVAL_REQUIRED):
+            for d_idx, d_rule in deny_rules:
+                tool_cov = d_rule.tool == "*" or d_rule.tool == rule.tool
+                act_cov = d_rule.action == "*" or d_rule.action == rule.action
+                agent_cov = d_rule.agent_id is None or d_rule.agent_id == rule.agent_id
+                res_cov = type(d_rule.resource) is AnyResource or (
+                    d_rule.resource == rule.resource and d_rule.resource_kind == rule.resource_kind
+                )
+                cond_cov = not d_rule.conditions
+                if tool_cov and act_cov and agent_cov and res_cov and cond_cov:
+                    findings.append(
+                        {
+                            "code": "DMT_LINT_SHADOWED_RULE",
+                            "severity": "error",
+                            "rule_index": idx,
+                            "shadowed_by": d_idx,
+                            "message": f"Rule #{idx} ({rule.effect.value} {rule.tool}.{rule.action}) is shadowed by DENY rule #{d_idx}",
+                        }
+                    )
+                    break
+
+    return findings

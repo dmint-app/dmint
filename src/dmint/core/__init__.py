@@ -102,7 +102,7 @@ from .models import (
     ToolRequest,
     TrustedContext,
 )
-from .policy import Condition, ConditionOperator, Policy, Rule, compute_tool_schema_hash, policy_digest
+from .policy import lint_policy, Condition, ConditionOperator, Policy, Rule, compute_tool_schema_hash, policy_digest
 from .resources import (
     ResourceKind,
     ResourceMatchingError,
@@ -194,6 +194,7 @@ __all__ = [
     "Policy",
     "PolicyProvenance",
     "PolicyError",
+    "lint_policy",
     "policy_digest",
     "REQUEST_BINDING_VERSION",
     "RequestValidationError",

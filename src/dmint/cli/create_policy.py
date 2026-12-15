@@ -588,6 +588,7 @@ def main_create(args: list[str] | None = None) -> int:
         help="Auto-learn a verified least-privilege policy.json from an audit.jsonl file (offline, zero LLM required)",
     )
     parser.add_argument("--tools", help="Optional path to tool source file for static AST discovery")
+    parser.add_argument("--from-openapi", dest="from_openapi", help="Generate deterministic policy from an OpenAPI 3.x JSON file")
     parser.add_argument("-provider", "--provider", help="LLM provider (e.g. openai, gemini, groq, openrouter, ollama)")
     parser.add_argument(
         "-base_url", "--base-url", help="OpenAI-compatible base URL (default: https://api.openai.com/v1)"
@@ -602,6 +603,20 @@ def main_create(args: list[str] | None = None) -> int:
         parsed = parser.parse_args(args)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 0
+
+    if getattr(parsed, "from_openapi", None):
+        from dmint.cli.explain_and_lint import scaffold_policy_from_openapi
+
+        try:
+            spec_data = json.loads(Path(parsed.from_openapi).read_text(encoding="utf-8"))
+            policy = scaffold_policy_from_openapi(spec_data)
+            out_path = Path(parsed.output or "policy.json")
+            out_path.write_text(json.dumps(policy.to_dict(), indent=2) + "\n", encoding="utf-8")
+            print(f"Generated OpenAPI policy with {len(policy.rules)} rule(s) -> {out_path}")
+            return 0
+        except Exception as exc:
+            print(f"Error: failed to scaffold policy from OpenAPI: {exc}", file=sys.stderr)
+            return 1
 
     has_offline_mode = bool(parsed.templates or parsed.rules or parsed.interactive or parsed.from_logs)
     has_prompt_mode = bool(parsed.prompt)

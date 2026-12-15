@@ -256,6 +256,14 @@ def main(args: list[str] | None = None) -> int:
         from dmint.cli.logs import main_learn_policy
 
         return main_learn_policy(cmd_args)
+    elif cmd == "explain":
+        from dmint.cli.explain_and_lint import main_explain
+
+        return main_explain(cmd_args)
+    elif cmd == "lint":
+        from dmint.cli.explain_and_lint import main_lint
+
+        return main_lint(cmd_args)
     else:
         print(f"dmint: error: unknown command '{cmd}'. See 'dmint --help' for Available Commands.\n", file=sys.stderr)
         parser.print_help(file=sys.stderr)
