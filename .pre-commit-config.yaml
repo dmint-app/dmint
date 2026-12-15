@@ -15,7 +15,7 @@ repos:
 
   # 2. Ruff: The modern Python equivalent of ESLint + Prettier (Rust-powered, 100x faster)
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.10
+    rev: v0.8.4
     hooks:
       # Linter (like ESLint) with auto-fix enabled
       - id: ruff-check

@@ -1,10 +1,9 @@
 name: Publish to PyPI
 
 on:
-  workflow_run:
-    workflows: ["CI"]
-    types: [completed]
-    branches: [main]
+  push:
+    tags:
+      - "v*.*.*"
   release:
     types: [published]
   workflow_dispatch:
@@ -12,6 +11,7 @@ on:
 permissions:
   id-token: write
   contents: read
+  attestations: write
 
 concurrency:
   group: pypi-publish
@@ -19,20 +19,13 @@ concurrency:
 
 jobs:
   build-and-publish:
-    if: >-
-      github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.10"
 
@@ -41,7 +34,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install build twine
 
-      - name: Read package version
+      - name: Read package version and verify CHANGELOG
         id: package-version
         run: |
           version=$(python - <<'PY'
@@ -52,7 +45,11 @@ jobs:
           match = re.search(r'^version\s*=\s*"([^"]+)"\s*$', text, re.MULTILINE)
           if match is None:
               raise SystemExit("Could not read version from pyproject.toml")
-          print(match.group(1))
+          version = match.group(1)
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          if f"## [{version}]" not in changelog:
+              raise SystemExit(f"CHANGELOG.md is missing release section '## [{version}]'")
+          print(version)
           PY
           )
           echo "value=${version}" >> "${GITHUB_OUTPUT}"
@@ -78,16 +75,21 @@ jobs:
               ;;
           esac
 
-      - name: Build package distributions
+      - name: Build reproducible package distributions
         if: steps.pypi-check.outputs.should_publish == 'true'
-        run: python -m build
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct) python -m build
 
-      - name: Verify package metadata
+      - name: Verify package metadata and generate checksums
         if: steps.pypi-check.outputs.should_publish == 'true'
-        run: twine check dist/*
+        run: |
+          twine check --strict dist/*
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
 
-      - name: Publish to PyPI
+      - name: Publish to PyPI with PEP 740 attestations
         if: steps.pypi-check.outputs.should_publish == 'true'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist/
+          attestations: true
