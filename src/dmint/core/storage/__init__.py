@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 from .base import ApprovalStore
+from .memory import InMemoryApprovalStore
 from .factory import create_approval_store, resolve_database_url
 from .sqlite import SQLiteApprovalStore
 from .thread_safe import ThreadSafeApprovalStore
@@ -12,6 +13,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ApprovalStore",
+    "InMemoryApprovalStore",
     "SQLAlchemyApprovalStore",
     "SQLiteApprovalStore",
     "ThreadSafeApprovalStore",

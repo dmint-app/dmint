@@ -324,6 +324,7 @@ class Dmint:
         "_webhook_notifier",
         "_policy_file",
         "_expected_policy_digest",
+        "_test_authority",
     )
 
     _policy: Policy
@@ -340,6 +341,7 @@ class Dmint:
     _webhook_notifier: WebhookNotifier | None
     _policy_file: str | Path | None
     _expected_policy_digest: str | None
+    _test_authority: Any
 
     def __init__(
         self,
@@ -412,6 +414,7 @@ class Dmint:
         object.__setattr__(self, "_approval_ttl", approval_ttl)
         object.__setattr__(self, "_clock", clock or (lambda: datetime.now(timezone.utc)))
         object.__setattr__(self, "_registered", weakref.WeakKeyDictionary())
+        object.__setattr__(self, "_test_authority", None)
         object.__setattr__(self, "_sealed", True)
         object.__setattr__(self, "_webhook_notifier", webhook_notifier)
         object.__setattr__(self, "_policy_file", policy_file)
@@ -566,6 +569,92 @@ class Dmint:
             integration_id=integration_id,
             clock=now_fn,
             policy_file=resolved_policy_file,
+        )
+
+    @classmethod
+    def for_testing(
+        cls,
+        policy: Policy | Mapping[str, Any] | str | Path,
+        *,
+        agent_id: str = "test-agent",
+        context: TrustedContext | Mapping[str, Any] | None = None,
+        approval_ttl: timedelta = timedelta(minutes=10),
+        deployment_epoch: str = "test",
+        integration_id: str = "test-runtime",
+        clock: Callable[[], datetime] | None = None,
+    ) -> "Dmint":
+        """Zero-disk, ephemeral-key Dmint engine for unit tests and CI."""
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from .authority import LocalApprovalAuthority
+        from .storage.memory import InMemoryApprovalStore
+        from .verification import DEFAULT_APPROVAL_AUDIENCE
+
+        if isinstance(policy, Policy):
+            resolved_policy = policy
+        elif isinstance(policy, Mapping):
+            resolved_policy = Policy.from_mapping(policy)
+        else:
+            resolved_policy = Policy.from_file(policy)
+
+        if isinstance(context, TrustedContext):
+            resolved_ctx = context
+        elif isinstance(context, Mapping):
+            resolved_ctx = TrustedContext(dict(context))
+        else:
+            resolved_ctx = TrustedContext({})
+
+        now_fn = clock or (lambda: datetime.now(timezone.utc))
+        priv = Ed25519PrivateKey.generate()
+        pub = priv.public_key()
+        issuer_id = "dmint-test-authority"
+        authority = LocalApprovalAuthority(
+            issuer_id=issuer_id,
+            audience=DEFAULT_APPROVAL_AUDIENCE,
+            private_key=priv,
+            clock=now_fn,
+        )
+        verifier = ApprovalVerifier(
+            trusted_issuers={issuer_id: pub},
+            audience=DEFAULT_APPROVAL_AUDIENCE,
+            clock=now_fn,
+        )
+        store = InMemoryApprovalStore(deployment_epoch=deployment_epoch, clock=now_fn)
+        prov = PolicyProvenance(f"{deployment_epoch}-{policy_digest(resolved_policy)[:8]}", policy_digest(resolved_policy), now_fn())
+        store.set_authoritative_policy(resolved_policy, prov)
+
+        engine = cls(
+            policy=resolved_policy,
+            agent_id=agent_id,
+            context=resolved_ctx,
+            approval_store=store,
+            approval_verifier=verifier,
+            policy_provenance=prov,
+            approval_ttl=approval_ttl,
+            integration_id=integration_id,
+            clock=now_fn,
+        )
+        object.__setattr__(engine, "_test_authority", authority)
+        return engine
+
+    def approve_pending(
+        self,
+        approval_id: str,
+        *,
+        approved_by: str = "test-approver",
+        reason: str | None = None,
+    ) -> ApprovalRecord:
+        """Approve a pending record using the ephemeral test authority (for_testing() engines only)."""
+        authority = getattr(self, "_test_authority", None)
+        if authority is None or self._approval_store is None:
+            raise AuthorizationError(
+                "approve_pending() is only available on Dmint.for_testing() instances",
+                code="DMT_AUTHORIZATION_ERROR",
+            )
+        return self._approval_store.approve_pending(
+            approval_id,
+            authority=authority,
+            approved_by=approved_by,
+            reason=reason,
         )
 
     def reload_policy(self) -> None:

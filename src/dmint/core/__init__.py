@@ -119,6 +119,7 @@ from .request_binding import (
 )
 from .storage import (
     ApprovalStore,
+    InMemoryApprovalStore,
     SQLiteApprovalStore,
     ThreadSafeApprovalStore,
     create_approval_store,
@@ -208,6 +209,7 @@ __all__ = [
     "ApprovalStore",
     "ApprovalStoreConfigurationError",
     "SQLAlchemyApprovalStore",
+    "InMemoryApprovalStore",
     "SQLiteApprovalStore",
     "ThreadSafeApprovalStore",
     "create_approval_store",

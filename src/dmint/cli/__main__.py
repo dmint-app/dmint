@@ -264,6 +264,10 @@ def main(args: list[str] | None = None) -> int:
         from dmint.cli.explain_and_lint import main_lint
 
         return main_lint(cmd_args)
+    elif cmd == "replay":
+        from dmint.cli.explain_and_lint import main_replay
+
+        return main_replay(cmd_args)
     else:
         print(f"dmint: error: unknown command '{cmd}'. See 'dmint --help' for Available Commands.\n", file=sys.stderr)
         parser.print_help(file=sys.stderr)

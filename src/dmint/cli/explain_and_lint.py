@@ -176,4 +176,101 @@ def main_lint(args: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["main_explain", "main_lint", "scaffold_policy_from_openapi"]
+
+
+def replay_audit_log(audit_path: str | Path, candidate_policy: Policy) -> dict[str, Any]:
+    """Re-evaluate recorded audit.jsonl tool calls against a candidate policy."""
+    path = Path(audit_path)
+    unchanged = 0
+    newly_denied: list[dict[str, Any]] = []
+    newly_allowed: list[dict[str, Any]] = []
+    newly_approval_required: list[dict[str, Any]] = []
+    total = 0
+
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        obj = json.loads(stripped)
+        tool = obj.get("tool")
+        action = obj.get("action")
+        if not tool or not action:
+            continue
+        total += 1
+        old_decision = str(obj.get("decision", "DENY")).upper()
+        resource = obj.get("resource")
+        details = obj.get("details") if isinstance(obj.get("details"), dict) else {}
+        raw_args = details.get("arguments")
+        arguments: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+        raw_ctx = details.get("context")
+        context_map: dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
+
+        req = ToolRequest(
+            request_id=f"replay_{obj.get('seq', total)}",
+            agent_id=str(obj.get("agent_id") or "default"),
+            tool=str(tool),
+            action=str(action),
+            resource=resource if isinstance(resource, str) else NO_RESOURCE,
+            arguments=arguments,
+            context=TrustedContext(context_map),
+        )
+        new_dec, new_code = candidate_policy.evaluate_detailed(req)
+        new_decision = new_dec.value.upper()
+        if new_decision == old_decision:
+            unchanged += 1
+        else:
+            diff_entry = {
+                "seq": obj.get("seq"),
+                "capability": f"{tool}.{action}",
+                "resource": resource,
+                "old_decision": old_decision,
+                "new_decision": new_decision,
+                "code": new_code or "DMT_ALLOWED",
+            }
+            if new_decision == "DENY":
+                newly_denied.append(diff_entry)
+            elif new_decision == "ALLOW":
+                newly_allowed.append(diff_entry)
+            else:
+                newly_approval_required.append(diff_entry)
+
+    return {
+        "total": total,
+        "unchanged": unchanged,
+        "newly_denied": newly_denied,
+        "newly_allowed": newly_allowed,
+        "newly_approval_required": newly_approval_required,
+    }
+
+
+def main_replay(args: list[str] | None = None) -> int:
+    """Replay recorded audit.jsonl entries against a candidate policy to preview impact."""
+    parser = argparse.ArgumentParser(
+        prog="dmint replay",
+        description="Replay recorded audit.jsonl events against a candidate policy.",
+    )
+    parser.add_argument("audit_log", help="Path to audit.jsonl file")
+    parser.add_argument("-p", "--policy", required=True, help="Path to candidate policy JSON file")
+    parser.add_argument("--json", dest="output_json", action="store_true", help="Output diff summary as JSON")
+    parsed = parser.parse_args(args)
+
+    try:
+        candidate = Policy.from_file(parsed.policy)
+        report = replay_audit_log(parsed.audit_log, candidate)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if parsed.output_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"Replayed {report['total']} event(s): "
+            f"{report['unchanged']} unchanged, "
+            f"{len(report['newly_denied'])} newly denied, "
+            f"{len(report['newly_allowed'])} newly allowed, "
+            f"{len(report['newly_approval_required'])} newly approval-required."
+        )
+    return 0
+
+__all__ = ["main_explain", "main_lint", "main_replay", "replay_audit_log", "scaffold_policy_from_openapi"]
