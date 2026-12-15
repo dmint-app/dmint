@@ -200,3 +200,8 @@ Any pull request modifying core authorization or transport code **must preserve 
    - Mypy static type checking
    - Twine package verification
 5. **Code Review**: A maintainer will review your pull request against Dmint's security invariant matrix.
+
+
+## Developer Certificate of Origin (DCO)
+
+All commits must include a `Signed-off-by` trailer (`git commit -s`) certifying that you have the right to submit the contribution under the Apache-2.0 license.

@@ -1,0 +1,4 @@
+# Default code owners
+* @dmint-app
+/src/dmint/core/ @dmint-app
+/.github/ @dmint-app

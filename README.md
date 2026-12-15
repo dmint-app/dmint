@@ -656,3 +656,15 @@ After CI succeeds for a push to `main`, the **Publish to PyPI** workflow publish
 ## License
 
 Dmint is licensed under the [Apache License, Version 2.0](LICENSE).
+
+
+## New in v2.1.0 (Web & SDK Ergonomics)
+
+- **Request-Scoped Identity (`dmint.bind`)**: O(1) multi-tenant views (`with dmint.bind(principal=user_id, context={"tenant": tenant_id}):`) with immutable base-context conflict protection.
+- **FastAPI / Starlette / ASGI Helpers (`dmint.web`)**: Standard HTTP `409` approval envelopes, non-blocking `await dmint.wait_for_approval(...)` via `asyncio.to_thread`, and authenticated per-principal poll routes.
+- **Policy Diagnostics & Testing**: `dmint explain`, `dmint lint --strict`, `dmint replay`, `dmint create-policy --from-openapi`, rule `expires_at`, and zero-disk `Dmint.for_testing()` + `InMemoryApprovalStore`.
+- **Governance & Contracts**: See [STABILITY.md](STABILITY.md), [SCOPE.md](SCOPE.md), [GOVERNANCE.md](GOVERNANCE.md), and [MAINTAINERS.md](MAINTAINERS.md).
+
+## What Dmint Does Not Protect Against
+
+Dmint is an application-layer deterministic authorization and approval gate—not an OS sandbox or prompt-injection filter. See [SCOPE.md](SCOPE.md) for the full threat-model boundary.

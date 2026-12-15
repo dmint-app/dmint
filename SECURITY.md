@@ -102,3 +102,14 @@ We follow responsible disclosure principles and commit to the following response
 3. **Patch Development & Testing**: We will develop and test a fix in a private branch, sharing the patch with the reporter for verification.
 4. **Release & Advisory**: We will publish a patched release on PyPI and GitHub, followed by a public Security Advisory crediting the finder (unless anonymity is requested).
 5. **Disclosure Window**: We adhere to a 90-day responsible disclosure window before public disclosure, or earlier upon mutual agreement once patches are deployed.
+
+
+## Key Compromise & Incident Recovery Runbook
+
+If an Ed25519 approval signing key (`signing.key`) or HMAC integrity key (`integrity.key`) is suspected compromised:
+
+1. **Rotate `DMINT_DEPLOYMENT_EPOCH`** immediately to a new epoch identifier (e.g., `prod-2026-12-15-r2`). This invalidates all pending and approved records from prior epochs.
+2. **Generate fresh keys** in the isolated authority zone (`dmint init-keys --force`) and export the new public key (`dmint export-public-key`).
+3. **Update `trusted_issuer.json` / `DMINT_TRUSTED_PUBLIC_KEY_HEX`** on all enforcement nodes and remove the compromised public key.
+4. **Verify audit log integrity** with `dmint logs --verify` (checks both rotated files and `.dmint/audit.head.json` anchor) and inspect recent `APPROVED`/`CONSUMED` events.
+5. **Re-verify policy digest** with `dmint policy-digest policy.json` against `DMINT_EXPECTED_POLICY_DIGEST`.

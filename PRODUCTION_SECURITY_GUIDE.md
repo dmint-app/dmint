@@ -485,3 +485,12 @@ echo "Pinned Digest: $DMINT_EXPECTED_POLICY_DIGEST"
 - [ ] **Audit Chain Verified**: `dmint logs --verify` reports a valid SHA-256 chain to the current head.
 - [ ] **Downstream Secret Isolation**: Database URLs and third-party API keys are injected into `dmint-mcp`, never into the AI agent's environment.
 - [ ] **Automated Self-Test**: `dmint doctor` exits with code `0` (`ALL CHECKS PASSED`).
+
+
+## Supply-Chain & Operational Hardening Notes
+
+- **Hash-Pinned Production Installs (`--require-hashes`)**: In production containers and CI images, install `dmint` and its transitive dependencies from a lockfile with `pip install --require-hashes -r requirements.lock` and verify release checksums against `SHA256SUMS.txt` and PEP 740 PyPI attestations.
+- **Direct No-Redirect URLs**: Outbound webhooks, remote policies, and MCP HTTP endpoints deliberately disable HTTP redirects (`follow_redirects=False`) to prevent SSRF redirect bypasses. Always configure final canonical HTTPS URLs directly.
+- **MCP Tool Schema Pinning (TOFU)**: `dmint create-mcp-policy` pins upstream MCP tool schemas on first discovery (Trust On First Use). Review generated `schema_hash` digests in version control before deploying to production.
+- **Asserted vs. Bound Identity (`agent_id`)**: `ToolRequest.agent_id` is an asserted string. In web applications, always derive `principal` from verified server-side authentication (JWT/session middleware) via `dmint.bind(principal=...)` or `dmint.web.dmint_request_scope(...)` — never trust raw client headers.
+- **Encryption at Rest & Recovery Sidecar**: Store SQLite/PostgreSQL approval databases and `audit.jsonl` on encrypted volumes (LUKS / KMS / CMEK), and place the rollback-detection sidecar on a separate volume via `DMINT_RECOVERY_SIDECAR_PATH`.
