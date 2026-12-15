@@ -84,8 +84,8 @@ jobs:
         if: steps.pypi-check.outputs.should_publish == 'true'
         run: |
           twine check --strict dist/*
-          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
+          (cd dist && sha256sum *.whl *.tar.gz) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish to PyPI with PEP 740 attestations
         if: steps.pypi-check.outputs.should_publish == 'true'

@@ -239,6 +239,8 @@ class SQLAlchemyApprovalStore(ApprovalStore):
             if raw_url.startswith("postgresql://"):
                 try:
                     import psycopg  # noqa: F401
+
+                    raw_url = "postgresql+psycopg://" + raw_url[len("postgresql://") :]
                 except ImportError:
                     try:
                         import psycopg2  # noqa: F401

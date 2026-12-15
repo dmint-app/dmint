@@ -28,6 +28,8 @@ def normalize_pg_url(url: str) -> str:
     if url.startswith("postgresql://"):
         try:
             import psycopg  # noqa: F401
+
+            url = "postgresql+psycopg://" + url[len("postgresql://") :]
         except ImportError:
             try:
                 import psycopg2  # noqa: F401
