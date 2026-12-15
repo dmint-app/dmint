@@ -1,5 +1,9 @@
 """Stable, machine-readable Dmint errors."""
 
+from __future__ import annotations
+
+from typing import Any
+
 
 class DmintError(Exception):
     """Base class for expected Dmint failures."""
@@ -45,6 +49,15 @@ class AuthorizationError(DmintError):
         super().__init__(message, code=code)
         self.request_id = request_id
         self.decision = decision
+
+    def to_http_envelope(self) -> dict[str, Any]:
+        """Return a stable JSON-serializable HTTP error payload."""
+        return {
+            "code": self.code,
+            "error": str(self),
+            "request_id": self.request_id,
+            "decision": self.decision,
+        }
 
 
 class ApprovalError(DmintError):
@@ -209,10 +222,30 @@ class ApprovalRequiredError(AuthorizationError):
         request_id: str,
         approval_id: str,
         request_fingerprint: str,
+        expires_at: str | None = None,
     ) -> None:
         super().__init__(message, code=self.code, request_id=request_id)
         self.approval_id = approval_id
         self.request_fingerprint = request_fingerprint
+        self.expires_at = expires_at
+
+    def to_http_envelope(self, *, poll_url_prefix: str = "/_dmint/approvals") -> dict[str, Any]:
+        """Return a stable HTTP 409 JSON envelope for pending human/authority approval."""
+        fp = (
+            self.request_fingerprint
+            if self.request_fingerprint.startswith("sha256:")
+            else f"sha256:{self.request_fingerprint}"
+        )
+        prefix = poll_url_prefix.rstrip("/")
+        return {
+            "code": self.code,
+            "approval_id": self.approval_id,
+            "request_id": self.request_id,
+            "request_fingerprint": fp,
+            "poll_url": f"{prefix}/{self.approval_id}",
+            "expires_at": self.expires_at,
+            "docs": "https://docs.dmint.app/reference/errors#dmt_approval_required",
+        }
 
 
 class ExecutionError(DmintError):

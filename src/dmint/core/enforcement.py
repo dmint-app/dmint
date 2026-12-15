@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 from functools import wraps
 import inspect
@@ -840,6 +841,7 @@ class Dmint:
             request_id=persisted.request_id,
             approval_id=persisted.approval_id,
             request_fingerprint=persisted.request_fingerprint,
+            expires_at=persisted.expires_at.isoformat(),
         )
 
     def _authorize_call(
@@ -1080,6 +1082,102 @@ class Dmint:
             return self._execute_snapshot(function, snapshot, consumed.request_id)
         except Exception as exc:
             raise ExecutionError("protected tool execution failed") from exc
+
+    def request_approval(
+        self,
+        protected_callable: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> ApprovalRecord:
+        """Persist (or deduplicate) a PENDING approval record for a protected call without raising."""
+        binding = getattr(protected_callable, "__dmint_binding__", None)
+        if type(binding) is not _ProtectedBinding or binding.owner is not self:
+            raise AuthorizationError(
+                "request_approval requires a callable protected by this Dmint instance",
+                code="DMT_AUTHORIZATION_FAILED",
+            )
+        if self._approval_store is None or self._policy_provenance is None or self._approval_ttl is None:
+            raise AuthorizationError(
+                "approval storage and policy provenance are required (along with approval_ttl)",
+                code="DMT_AUTHORIZATION_ERROR",
+            )
+        bound_self = getattr(protected_callable, "__self__", None)
+        call_args = (
+            (bound_self, *args) if (bound_self is not None and (not args or args[0] is not bound_self)) else args
+        )
+        _, _, request = self._prepare_call(
+            binding.function,
+            call_args,
+            kwargs,
+            capability=binding.capability,
+            resource=binding.resource,
+        )
+        now = self._clock()
+        provenance = PolicyProvenance(
+            self._policy_provenance.version_id,
+            self._policy_provenance.policy_digest,
+            now,
+        )
+        record = ApprovalRecord.create(
+            request=request,
+            integration_id=self._integration_id,
+            capability_id=binding.capability,
+            policy_provenance=provenance,
+            created_at=now,
+            expires_at=now + self._approval_ttl,
+        )
+        return self._approval_store.save_pending(record)
+
+    async def wait_for_approval(
+        self,
+        approval_id: str,
+        *,
+        timeout: float = 30.0,
+        poll_interval: float = 0.25,
+    ) -> tuple[ApprovalRecord, ApprovalAssertion]:
+        """Asynchronously wait for an approval without blocking the ASGI event loop."""
+        from .approvals import ApprovalState
+        from .errors import ApprovalExpiredError
+
+        if self._approval_store is None:
+            raise AuthorizationError("approval store is not configured", code="DMT_AUTHORIZATION_ERROR")
+        store = self._approval_store
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, float(timeout))
+        sleep_step = max(0.01, float(poll_interval))
+
+        while True:
+            record = await asyncio.to_thread(store.get, approval_id)
+            if record is None:
+                raise AuthorizationError("approval not found", code="DMT_APPROVAL_NOT_FOUND")
+            if record.state is ApprovalState.APPROVED:
+                assertion = None
+                if hasattr(store, "get_approved_assertion_for_request"):
+                    matched = await asyncio.to_thread(
+                        store.get_approved_assertion_for_request,
+                        request_fingerprint=record.request_fingerprint,
+                        principal_id=record.request.agent_id,
+                        integration_id=record.integration_id,
+                    )
+                    if matched is not None:
+                        record, assertion = matched
+                if assertion is None:
+                    raise AuthorizationError(
+                        "approved record is missing signed assertion credential",
+                        code="DMT_APPROVAL_INVALID",
+                    )
+                return record, assertion
+            if record.state in (ApprovalState.REJECTED, ApprovalState.POLICY_INVALIDATED, ApprovalState.CANCELLED, ApprovalState.CONSUMED):
+                raise AuthorizationError(
+                    f"approval {approval_id} entered terminal state {record.state.value}",
+                    code="DMT_APPROVAL_REJECTED",
+                    request_id=record.request_id,
+                )
+            if record.state is ApprovalState.EXPIRED or self._clock() >= record.expires_at:
+                raise ApprovalExpiredError(f"approval {approval_id} has expired")
+            if loop.time() >= deadline:
+                raise ApprovalExpiredError(f"timed out waiting for approval {approval_id}")
+            await asyncio.sleep(min(sleep_step, max(0.01, deadline - loop.time())))
 
     def protected(
         self,
@@ -1350,3 +1448,22 @@ class BoundDmintView:
         return _scoped_decorator
 
     protect = protected
+
+    def request_approval(
+        self,
+        protected_callable: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> ApprovalRecord:
+        with self:
+            return self._owner.request_approval(protected_callable, *args, **kwargs)
+
+    async def wait_for_approval(
+        self,
+        approval_id: str,
+        *,
+        timeout: float = 30.0,
+        poll_interval: float = 0.25,
+    ) -> tuple[ApprovalRecord, ApprovalAssertion]:
+        async with self:
+            return await self._owner.wait_for_approval(approval_id, timeout=timeout, poll_interval=poll_interval)

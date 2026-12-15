@@ -207,6 +207,7 @@ def main_pending(args: list[str] | None = None) -> int:
 """,
     )
     parser.add_argument("--json", dest="output_json", action="store_true", help="Output pending records as JSON")
+    parser.add_argument("--prune", action="store_true", help="Prune expired pending approval records before listing")
     parser.add_argument(
         "--db-path",
         default=None,
@@ -249,6 +250,11 @@ def main_pending(args: list[str] | None = None) -> int:
 
     try:
         with store:
+            pruned_count = 0
+            if getattr(parsed, "prune", False):
+                pruned_count = store.cleanup_expired()
+                if not parsed.output_json:
+                    print(f"Pruned {pruned_count} expired approval record(s).")
             pending_records = store.list_pending(limit=parsed.limit)
 
             active_epoch = parsed.deployment_epoch or os.environ.get("DMINT_DEPLOYMENT_EPOCH", "default")
