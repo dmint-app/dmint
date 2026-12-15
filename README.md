@@ -15,6 +15,15 @@
 
 </div>
 
+> **Project Status: Beta — Active Development Paused**
+>
+> Dmint is currently solo-maintained and active feature development is paused.
+> The core SDK and v2.0.5 security fixes are available as-is for evaluation and testing,
+> but a broader security audit backlog remains open (see [Issue #16](https://github.com/dmint-app/dmint/issues/16)).
+>
+> **Looking for co-maintainers & contributors:** If you use Dmint and want to help
+> tackle specific audit items or take over maintenance, please check the pinned issue.
+
 ---
 
 Dmint places a strict, tamper-evident security boundary between AI agents and the sensitive tools, databases, APIs, and file systems they control. Every tool invocation is intercepted, canonicalized via **RFC 8785**, and evaluated against declarative policies before execution—ensuring that agents cannot execute unauthorized or destructive commands even when subject to prompt injection or jailbreak attacks.
