@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-15
+
+### Added
+- **Request-Scoped Multi-Tenant Identity (`dmint.bind`)**: O(1) `BoundDmintView` context manager (`with dmint.bind(principal=..., context=...):` and `async with`) sharing policy and registrations by reference with immutable base-context conflict protection.
+- **Web / ASGI Integration (`dmint.web`)**: Standard HTTP `409` approval envelope (`ApprovalRequiredError.to_http_envelope()`), non-blocking `await dmint.wait_for_approval(...)` (offloading synchronous store calls via `asyncio.to_thread`), auth-derived `dmint_request_scope(...)`, and `install_fastapi_exception_handlers(...)` with per-principal poll authorization.
+- **Policy Diagnostics & Authoring**: `dmint explain`, `dmint lint --strict`, `dmint replay <audit.jsonl> -p <policy.json>`, `dmint create-policy --from-openapi <openapi.json>`, `dmint pending --prune`, and ISO-8601 rule expiry (`Rule(..., expires_at=...)` returning `DMT_RULE_EXPIRED`).
+- **Testing Ergonomics**: Zero-disk, thread-safe `InMemoryApprovalStore` and `Dmint.for_testing()` with ephemeral Ed25519 keys and `engine.approve_pending(...)`.
+- **Governance & Supply Chain**: `STABILITY.md`, `SCOPE.md`, `GOVERNANCE.md`, `MAINTAINERS.md`, `CODE_OF_CONDUCT.md`, `.github/CODEOWNERS`, `.github/dependabot.yml`, PR/issue templates, and key-compromise incident runbook in `SECURITY.md`.
+
+### Security & Hardening
+- **Audit Log Chain & Rotation Continuity (`G-01..G-04`)**: Preserved `seq` and `prev_hash` across log rotation, added `.dmint/audit.head.json` head anchor with tail-truncation verification, and rejected `/dev/null`, `NUL`, FIFOs, and non-regular audit log paths.
+- **Storage Locks & External Sidecar (`S-01..S-03`)**: Supported `DMINT_RECOVERY_SIDECAR_PATH` and replaced unbounded blocking `flock` waits with bounded `5.0s` `LOCK_EX | LOCK_NB` polling.
+- **CI/CD & Release Hardening (`P-01..P-12`, `T-04`)**: Pinned all GitHub Actions to live-fetched 40-char commit SHAs, gated PyPI publish on `v*.*.*` tags/releases with `CHANGELOG.md` verification, reproducible `SOURCE_DATE_EPOCH` builds, `SHA256SUMS.txt`, and PEP 740 build attestations; added `--cov-fail-under=80`, `pip-audit`, sdist install verification, and PR mutation checks.
+
 ## [2.0.10] - 2026-12-01
 
 ### Coding-Agent Hook Hardening & Config Integrity

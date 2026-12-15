@@ -180,7 +180,7 @@ dmint --version
 ```
 
 ```text
-dmint 2.0.10
+dmint 2.1.0
 ```
 
 ---
@@ -4358,7 +4358,7 @@ dmint-mcp [action] [options]
 DOCUMENT: Python Core API Reference
 URL: https://docs.dmint.app/reference/core-api
 SECTION: Reference
-SUMMARY: Public classes, signatures, methods, and parameters in the dmint 2.0.10 package.
+SUMMARY: Public classes, signatures, methods, and parameters in the dmint 2.1.0 package.
 ================================================================================
 
 # Python Core API Reference (`dmint`)
