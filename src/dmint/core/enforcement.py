@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextvars
+from functools import wraps
 import inspect
 import logging
 import warnings
@@ -41,6 +43,10 @@ ResourceResolver = Callable[[Mapping[str, Any]], str]
 ResourceSpec = NoResource | ResourceResolver
 
 _AUTHORIZATION_TOKEN = object()
+_ACTIVE_BOUND_SCOPE: contextvars.ContextVar[tuple["Dmint", str, TrustedContext] | None] = contextvars.ContextVar(
+    "dmint_active_bound_scope",
+    default=None,
+)
 
 _TRUSTED_ISSUER_ALIASES = (
     "dmint-cli",
@@ -594,10 +600,53 @@ class Dmint:
             raise AttributeError("Dmint configuration is immutable")
         object.__setattr__(self, name, value)
 
+    def _active_identity(self) -> tuple[str, TrustedContext]:
+        """Return the active (agent_id, TrustedContext) from bound scope or base engine."""
+        scope = _ACTIVE_BOUND_SCOPE.get()
+        if scope is not None and scope[0] is self:
+            return scope[1], scope[2]
+        return self._agent_id, self._context
+
+    def bind(
+        self,
+        *,
+        principal: str | None = None,
+        agent_id: str | None = None,
+        context: TrustedContext | Mapping[str, Any] | None = None,
+    ) -> "BoundDmintView":
+        """Return an O(1) request-scoped view sharing policy, registrations, and store by reference."""
+        raw_principal = principal if principal is not None else (agent_id if agent_id is not None else self._agent_id)
+        eff_principal = validate_text(raw_principal, "principal")
+        if context is None:
+            extra_map: Mapping[str, Any] = {}
+        elif isinstance(context, TrustedContext):
+            extra_map = context.values
+        elif isinstance(context, Mapping):
+            extra_map = context
+        else:
+            raise AuthorizationError("context must be a mapping or TrustedContext", code="DMT_INVALID_REQUEST")
+
+        base_values = self._context.values
+        merged: dict[str, Any] = dict(base_values)
+        for key, val in extra_map.items():
+            if key in base_values and base_values[key] != val:
+                raise AuthorizationError(
+                    f"cannot override immutable base context key {key!r}",
+                    code="DMT_INVALID_REQUEST",
+                )
+            merged[key] = val
+        merged_ctx = TrustedContext(merged)
+        return BoundDmintView(self, eff_principal, merged_ctx)
+
     def _evaluate_decision(self, request: ToolRequest) -> Decision:
         if type(request) is not ToolRequest:
             raise AuthorizationError("invalid authorization request", code="DMT_INVALID_REQUEST")
-        if request.agent_id != self._agent_id or request.context.values != self._context.values:
+        active_agent_id, active_context = self._active_identity()
+        base_mismatch = any(
+            k not in request.context.values or request.context.values[k] != v
+            for k, v in self._context.values.items()
+        )
+        if request.agent_id != active_agent_id or base_mismatch or request.context.values != active_context.values:
             raise AuthorizationError(
                 "request identity or trusted context mismatch",
                 code="DMT_INVALID_REQUEST",
@@ -622,7 +671,12 @@ class Dmint:
     def _evaluate(self, request: ToolRequest) -> Decision:
         if type(request) is not ToolRequest:
             raise AuthorizationError("invalid authorization request", code="DMT_INVALID_REQUEST")
-        if request.agent_id != self._agent_id or request.context.values != self._context.values:
+        active_agent_id, active_context = self._active_identity()
+        base_mismatch = any(
+            k not in request.context.values or request.context.values[k] != v
+            for k, v in self._context.values.items()
+        )
+        if request.agent_id != active_agent_id or base_mismatch or request.context.values != active_context.values:
             raise AuthorizationError(
                 "request identity or trusted context mismatch",
                 code="DMT_INVALID_REQUEST",
@@ -735,14 +789,15 @@ class Dmint:
         bound = signature.bind(*call_args, **call_kwargs)
         bound.apply_defaults()
         snapshot = InvocationSnapshot.from_bound(bound)
+        active_agent_id, active_context = self._active_identity()
         request = ToolRequest(
             request_id=request_id or new_request_id(),
-            agent_id=self._agent_id,
+            agent_id=active_agent_id,
             tool=tool,
             action=action,
             resource=_resolve_resource(resource, snapshot.arguments),
             arguments=snapshot.as_arguments(),
-            context=self._context,
+            context=active_context,
         )
         return target, snapshot, request
 
@@ -927,9 +982,10 @@ class Dmint:
                 integration_id=self._integration_id,
                 capability_id=binding.capability,
             )
+            active_agent_id, _ = self._active_identity()
             matched = self._approval_store.get_approved_assertion_for_request(
                 request_fingerprint=probe_fp,
-                principal_id=self._agent_id,
+                principal_id=active_agent_id,
                 integration_id=self._integration_id,
             )
             if matched is not None:
@@ -937,7 +993,7 @@ class Dmint:
             else:
                 existing_record = self._approval_store.find_by_fingerprint(
                     request_fingerprint=probe_fp,
-                    principal_id=self._agent_id,
+                    principal_id=active_agent_id,
                     integration_id=self._integration_id,
                 )
                 if existing_record is not None and existing_record.state.value == "CONSUMED":
@@ -1182,5 +1238,115 @@ class Dmint:
             return cast(F, guarded)
 
         return decorator
+
+    protect = protected
+
+
+class BoundDmintView:
+    """Lightweight, O(1) request-scoped view over a shared Dmint engine."""
+
+    def __init__(self, owner: Dmint, principal: str, context: TrustedContext) -> None:
+        self._owner = owner
+        self._principal = principal
+        self._context = context
+        self._tokens: list[contextvars.Token[tuple[Dmint, str, TrustedContext] | None]] = []
+
+    @property
+    def principal(self) -> str:
+        return self._principal
+
+    @property
+    def agent_id(self) -> str:
+        return self._principal
+
+    @property
+    def context(self) -> TrustedContext:
+        return self._context
+
+    @property
+    def engine(self) -> Dmint:
+        return self._owner
+
+    def __enter__(self) -> "BoundDmintView":
+        tok = _ACTIVE_BOUND_SCOPE.set((self._owner, self._principal, self._context))
+        self._tokens.append(tok)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._tokens:
+            _ACTIVE_BOUND_SCOPE.reset(self._tokens.pop())
+
+    async def __aenter__(self) -> "BoundDmintView":
+        return self.__enter__()
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.__exit__(exc_type, exc, tb)
+
+    def authorize(
+        self,
+        function: F,
+        *args: Any,
+        capability: str,
+        resource: ResourceSpec = NO_RESOURCE,
+        **kwargs: Any,
+    ) -> AuthorizedRequest:
+        with self:
+            return self._owner.authorize(function, *args, capability=capability, resource=resource, **kwargs)
+
+    def execute(self, authorized: AuthorizedRequest) -> Any:
+        with self:
+            return self._owner.execute(authorized)
+
+    def retry(
+        self,
+        protected_callable: Callable[..., Any],
+        *args: Any,
+        approval_credential: ApprovalAssertion | bytes | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        with self:
+            return self._owner.retry(protected_callable, *args, approval_credential=approval_credential, **kwargs)
+
+    def protected(
+        self,
+        capability: str | None = None,
+        *,
+        tool: str | None = None,
+        action: str | None = None,
+        resource: ResourceSpec = NO_RESOURCE,
+        resource_param: str | None = None,
+    ) -> Callable[[F], F]:
+        base_decorator = self._owner.protected(
+            capability,
+            tool=tool,
+            action=action,
+            resource=resource,
+            resource_param=resource_param,
+        )
+        view = self
+
+        def _scoped_decorator(function: F) -> F:
+            guarded = base_decorator(function)
+            if inspect.iscoroutinefunction(guarded):
+
+                @wraps(guarded)
+                async def _async_scoped(*args: Any, **kwargs: Any) -> Any:
+                    async with view:
+                        return await guarded(*args, **kwargs)
+
+                if hasattr(guarded, "__dmint_binding__"):
+                    setattr(_async_scoped, "__dmint_binding__", getattr(guarded, "__dmint_binding__"))
+                return _async_scoped  # type: ignore[return-value]
+
+            @wraps(guarded)
+            def _sync_scoped(*args: Any, **kwargs: Any) -> Any:
+                with view:
+                    return guarded(*args, **kwargs)
+
+            if hasattr(guarded, "__dmint_binding__"):
+                setattr(_sync_scoped, "__dmint_binding__", getattr(guarded, "__dmint_binding__"))
+            return _sync_scoped  # type: ignore[return-value]
+
+        return _scoped_decorator
 
     protect = protected

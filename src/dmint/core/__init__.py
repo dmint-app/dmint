@@ -42,7 +42,7 @@ from .canonicalize import (
     canonicalize_bytes,
     canonicalize_request,
 )
-from .enforcement import AuthorizedRequest, Dmint, InvocationSnapshot
+from .enforcement import AuthorizedRequest, BoundDmintView, Dmint, InvocationSnapshot
 from .redaction import redact_database_url
 from .audit import (
     AuditLogger,
@@ -177,6 +177,7 @@ __all__ = [
     "CorruptApprovalRecordError",
     "DeprecatedStorageFormatError",
     "Decision",
+    "BoundDmintView",
     "Dmint",
     "DmintError",
     "ExecutionError",
